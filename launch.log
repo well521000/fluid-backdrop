@@ -1,4 +1,4 @@
-2026-12-25 14:44:29.706 FluidBackdrop[4448:17671] BackdropRenderer init start
-2026-12-25 14:44:31.272 FluidBackdrop[4448:17671] BackdropRenderer init done
-2026-12-25 14:44:31.405 FluidBackdrop[4448:17671] BackdropRenderer first draw, drawableSize=1206.000000 x 2622.000000
-com.wl.fluidbackdrop: 4448
+2026-12-25 15:02:09.506 FluidBackdrop[4339:17125] BackdropRenderer init start
+2026-12-25 15:02:10.704 FluidBackdrop[4339:17125] BackdropRenderer init done
+2026-12-25 15:02:10.793 FluidBackdrop[4339:17125] BackdropRenderer first draw, drawableSize=1206.000000 x 2622.000000
+com.wl.fluidbackdrop: 4339
