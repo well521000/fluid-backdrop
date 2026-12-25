@@ -436,7 +436,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         if !didLogFirstDraw {
             didLogFirstDraw = true
             NSLog("BackdropRenderer first draw, drawableSize=%@",
-                  NSStringFromCGSize(view.drawableSize))
+                  NSCoder.string(for: view.drawableSize))
         }
         let drawableSize = view.drawableSize
         guard drawableSize.width > 0, drawableSize.height > 0 else { return }
