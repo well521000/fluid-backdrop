@@ -2,8 +2,17 @@ import SwiftUI
 import MetalKit
 import UIKit
 
-/// SwiftUI shell around an MTKView that renders a slowly flowing,
-/// blurred, colour-graded version of the chosen image (album-art style).
+/// SwiftUI shell around an MTKView that renders the chosen image as a
+/// slowly flowing, folded album-art backdrop.
+///
+/// Pipeline (three passes, all render passes):
+///   1. Composite — three rotating artwork quads drawn instanced into a
+///      quarter-resolution rgba16Float texture, opaque overwrite.
+///   2. Blur — separable Gaussian, horizontal then vertical, same size,
+///      out-of-bounds taps read as zero so alpha decays at the edges.
+///   3. Mesh — a 64x64 grid whose vertices breathe between a flat layout
+///      and a precomputed fold deformation, sampling the blurred texture
+///      and applying the final colour grade.
 struct BackdropView: UIViewRepresentable {
     var image: UIImage?
 
@@ -39,34 +48,67 @@ struct BackdropView: UIViewRepresentable {
 final class BackdropRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let pipelineState: MTLRenderPipelineState
+    private let compositePipeline: MTLRenderPipelineState
+    private let blurPipeline: MTLRenderPipelineState
+    private let meshPipeline: MTLRenderPipelineState
     private let samplerState: MTLSamplerState
-    private let dummyTexture: MTLTexture
+    private let fallbackTexture: MTLTexture
 
-    private var currentTexture: MTLTexture?
-    private var previousTexture: MTLTexture?
+    private var currentTexture: MTLTexture
+    private var previousTexture: MTLTexture
     private var crossfadeStart: CFTimeInterval = 0
     private let crossfadeDuration: Double = 0.8
     private let startTime = CACurrentMediaTime()
 
-    // Adaptive colour parameters, recomputed per image.
-    private var dim: Float = 0.28
-    private var shadowLift: Float = 0.07
-    private var proceduralMix: Float = 1.0   // 1 = no image yet, pure procedural
-    private var averageColor = SIMD3<Float>(0.10, 0.16, 0.24)
+    // Intermediate quarter-resolution textures (composite + blur ping-pong).
+    private var intermediateA: MTLTexture?
+    private var intermediateB: MTLTexture?
+    private var intermediateSize = CGSize.zero
 
-    private struct Uniforms {
+    // Fold mesh: six precomputed deformation variants, rotated at each
+    // breathing valley.
+    private var gridBuffers: [MTLBuffer] = []
+    private var gridIndexBuffer: MTLBuffer?
+    private var gridAspect: Double = 0
+    private var gridVariant = 0
+    private var previousMorphDelta: Double = 0
+
+    private struct CompositeUniforms {
         var time: Float
         var aspect: Float
         var crossfade: Float
-        var dim: Float
-        var shadowLift: Float
-        var proceduralMix: Float
-        var saturation: Float
-        var avgR: Float
-        var avgG: Float
-        var avgB: Float
-        var hasImage: Float
+        var pad: Float = 0
+    }
+
+    private struct LayerUniform {
+        var angle: Float
+        var scale: Float
+        var offsetX: Float
+        var offsetY: Float
+    }
+
+    private struct BlurUniforms {
+        var directionX: Float
+        var directionY: Float
+        var texelX: Float
+        var texelY: Float
+        var sigma: Float
+        var pad0: Float = 0
+        var pad1: Float = 0
+        var pad2: Float = 0
+    }
+
+    private struct MeshUniforms {
+        var morph: Float
+        var pad0: Float = 0
+        var pad1: Float = 0
+        var pad2: Float = 0
+    }
+
+    private struct GridVertex {
+        var a: SIMD2<Float>
+        var b: SIMD2<Float>
+        var uv: SIMD2<Float>
     }
 
     override init() {
@@ -83,30 +125,41 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         } catch {
             fatalError("Shader compile failed: \(error)")
         }
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "backdropVertex")
-        descriptor.fragmentFunction = library.makeFunction(name: "backdropFragment")
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        do {
-            pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
-        } catch {
-            fatalError("Pipeline creation failed: \(error)")
+
+        func makePipeline(vertex: String, fragment: String,
+                          format: MTLPixelFormat) -> MTLRenderPipelineState {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: vertex)
+            descriptor.fragmentFunction = library.makeFunction(name: fragment)
+            descriptor.colorAttachments[0].pixelFormat = format
+            do {
+                return try device.makeRenderPipelineState(descriptor: descriptor)
+            } catch {
+                fatalError("Pipeline creation failed: \(error)")
+            }
         }
+
+        compositePipeline = makePipeline(vertex: "compositeVertex",
+                                         fragment: "compositeFragment",
+                                         format: .rgba16Float)
+        blurPipeline = makePipeline(vertex: "fullscreenVertex",
+                                    fragment: "blurFragment",
+                                    format: .rgba16Float)
+        meshPipeline = makePipeline(vertex: "meshVertex",
+                                    fragment: "meshFragment",
+                                    format: .bgra8Unorm)
 
         let samplerDescriptor = MTLSamplerDescriptor()
         samplerDescriptor.minFilter = .linear
         samplerDescriptor.magFilter = .linear
-        samplerDescriptor.mipFilter = .linear
-        samplerDescriptor.sAddressMode = .mirrorRepeat
-        samplerDescriptor.tAddressMode = .mirrorRepeat
+        samplerDescriptor.mipFilter = .notMipmapped
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
         samplerState = device.makeSamplerState(descriptor: samplerDescriptor)!
 
-        let dummyDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
-        dummyTexture = device.makeTexture(descriptor: dummyDescriptor)!
-        var pixel: [UInt8] = [26, 41, 61, 255]
-        dummyTexture.replace(region: MTLRegionMake2D(0, 0, 1, 1),
-                             mipmapLevel: 0, withBytes: &pixel, bytesPerRow: 4)
+        fallbackTexture = Self.makeFallbackTexture(device: device)
+        currentTexture = fallbackTexture
+        previousTexture = fallbackTexture
 
         super.init()
     }
@@ -116,47 +169,19 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     func setImage(_ image: UIImage?) {
         previousTexture = currentTexture
         crossfadeStart = CACurrentMediaTime()
-
-        guard let image else {
-            currentTexture = nil
-            proceduralMix = 1.0
-            return
-        }
-
-        currentTexture = makeTexture(from: image)
-        let stats = analyze(image)
-        averageColor = stats.average
-
-        // Adaptive grading so extreme covers still look good:
-        // bright covers get dimmed harder, dark covers get more shadow
-        // lift, and near-uniform covers (pure black / pure white) get
-        // procedural light spots blended in so the flow stays visible.
-        let lum = stats.luminance
-        if lum > 0.65 {
-            dim = 0.28 + Float(min(1, (lum - 0.65) / 0.35)) * 0.27
-        } else if lum < 0.15 {
-            dim = 0.12
+        if let image, let texture = makeArtworkTexture(from: image) {
+            currentTexture = texture
         } else {
-            dim = 0.28
-        }
-        shadowLift = lum < 0.15 ? 0.14 : (lum > 0.65 ? 0.03 : 0.07)
-
-        if stats.stdDev < 0.04 {
-            proceduralMix = 0.55
-        } else if stats.stdDev < 0.10 {
-            proceduralMix = 0.30
-        } else {
-            proceduralMix = 0.08
+            currentTexture = fallbackTexture
         }
     }
 
-    private func makeTexture(from image: UIImage) -> MTLTexture? {
+    private func makeArtworkTexture(from image: UIImage) -> MTLTexture? {
         let size = 256
         guard let pixels = rasterize(image, width: size, height: size) else { return nil }
-
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: size, height: size, mipmapped: true)
-        descriptor.usage = [.shaderRead, .renderTarget]
+            pixelFormat: .rgba8Unorm, width: size, height: size, mipmapped: false)
+        descriptor.usage = .shaderRead
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
         pixels.withUnsafeBytes { buffer in
             texture.replace(region: MTLRegionMake2D(0, 0, size, size),
@@ -164,44 +189,44 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                             withBytes: buffer.baseAddress!,
                             bytesPerRow: size * 4)
         }
-        if let commandBuffer = commandQueue.makeCommandBuffer(),
-           let blit = commandBuffer.makeBlitCommandEncoder() {
-            blit.generateMipmaps(for: texture)
-            blit.endEncoding()
-            commandBuffer.commit()
-        }
         return texture
     }
 
-    private struct ImageStats {
-        var average: SIMD3<Float>
-        var luminance: Double
-        var stdDev: Double
-    }
-
-    private func analyze(_ image: UIImage) -> ImageStats {
-        let size = 32
-        guard let pixels = rasterize(image, width: size, height: size) else {
-            return ImageStats(average: averageColor, luminance: 0.3, stdDev: 0.2)
+    /// Procedural deep rock-grey artwork with two soft light spots, used
+    /// before any image is chosen (and when image loading fails) so the
+    /// backdrop never renders pure black.
+    private static func makeFallbackTexture(device: MTLDevice) -> MTLTexture {
+        let size = 256
+        var pixels = [UInt8](repeating: 255, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let u = Double(x) / Double(size - 1)
+                let v = Double(y) / Double(size - 1)
+                var r = 0.13, g = 0.14, b = 0.17
+                let d1 = (u - 0.34) * (u - 0.34) + (v - 0.38) * (v - 0.38)
+                let s1 = exp(-d1 / 0.055)
+                r += 0.30 * s1; g += 0.36 * s1; b += 0.44 * s1
+                let d2 = (u - 0.69) * (u - 0.69) + (v - 0.64) * (v - 0.64)
+                let s2 = exp(-d2 / 0.042)
+                r += 0.42 * s2; g += 0.32 * s2; b += 0.22 * s2
+                let i = (y * size + x) * 4
+                pixels[i]     = UInt8(min(1, r) * 255)
+                pixels[i + 1] = UInt8(min(1, g) * 255)
+                pixels[i + 2] = UInt8(min(1, b) * 255)
+                pixels[i + 3] = 255
+            }
         }
-        var r = 0.0, g = 0.0, b = 0.0
-        var luminances: [Double] = []
-        luminances.reserveCapacity(size * size)
-        for i in stride(from: 0, to: pixels.count, by: 4) {
-            let pr = Double(pixels[i]) / 255
-            let pg = Double(pixels[i + 1]) / 255
-            let pb = Double(pixels[i + 2]) / 255
-            r += pr; g += pg; b += pb
-            luminances.append(0.2126 * pr + 0.7152 * pg + 0.0722 * pb)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: size, height: size, mipmapped: false)
+        descriptor.usage = .shaderRead
+        let texture = device.makeTexture(descriptor: descriptor)!
+        pixels.withUnsafeBytes { buffer in
+            texture.replace(region: MTLRegionMake2D(0, 0, size, size),
+                            mipmapLevel: 0,
+                            withBytes: buffer.baseAddress!,
+                            bytesPerRow: size * 4)
         }
-        let count = Double(size * size)
-        let meanLum = luminances.reduce(0, +) / count
-        let variance = luminances.reduce(0) { $0 + ($1 - meanLum) * ($1 - meanLum) } / count
-        return ImageStats(
-            average: SIMD3<Float>(Float(r / count), Float(g / count), Float(b / count)),
-            luminance: meanLum,
-            stdDev: variance.squareRoot()
-        )
+        return texture
     }
 
     /// Draws the image aspect-fill into an RGBA8 buffer over a dark base,
@@ -235,76 +260,447 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         return pixels
     }
 
+    // MARK: Intermediate textures
+
+    private func ensureIntermediates(drawableSize: CGSize) {
+        let longEdge = max(drawableSize.width, drawableSize.height)
+        guard longEdge > 0 else { return }
+        let scale = min(0.25, 256.0 / longEdge)
+        let size = CGSize(width: max(2, (drawableSize.width * scale).rounded()),
+                          height: max(2, (drawableSize.height * scale).rounded()))
+        guard size != intermediateSize else { return }
+        intermediateSize = size
+
+        func makeTexture() -> MTLTexture? {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: Int(size.width), height: Int(size.height),
+                mipmapped: false)
+            descriptor.usage = [.renderTarget, .shaderRead]
+            descriptor.storageMode = .private
+            return device.makeTexture(descriptor: descriptor)
+        }
+        intermediateA = makeTexture()
+        intermediateB = makeTexture()
+    }
+
+    private func passDescriptor(for texture: MTLTexture) -> MTLRenderPassDescriptor {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = texture
+        descriptor.colorAttachments[0].loadAction = .clear
+        descriptor.colorAttachments[0].storeAction = .store
+        descriptor.colorAttachments[0].clearColor =
+            MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        return descriptor
+    }
+
+    // MARK: Fold mesh generation
+
+    private struct FoldVariant {
+        var frameAngle: Double
+        var curveOffset: Double
+        var phase: Double
+        var phase2: Double
+        var curveSign: Double
+        var shearSign: Double
+        var vortexSign: Double
+        var pivotS: Double
+        var pivotT: Double
+    }
+
+    private static let foldVariants: [FoldVariant] = [
+        FoldVariant(frameAngle:  0.00, curveOffset:  0.05, phase: 0.4, phase2: 1.7,
+                    curveSign:  1, shearSign:  1, vortexSign:  1, pivotS:  0.04, pivotT: -0.03),
+        FoldVariant(frameAngle:  0.55, curveOffset: -0.10, phase: 2.1, phase2: 0.3,
+                    curveSign: -1, shearSign: -1, vortexSign: -1, pivotS: -0.06, pivotT:  0.05),
+        FoldVariant(frameAngle: -0.48, curveOffset:  0.12, phase: 3.6, phase2: 2.9,
+                    curveSign:  1, shearSign: -1, vortexSign:  1, pivotS:  0.08, pivotT:  0.06),
+        FoldVariant(frameAngle:  1.05, curveOffset: -0.04, phase: 1.2, phase2: 4.1,
+                    curveSign: -1, shearSign:  1, vortexSign: -1, pivotS: -0.03, pivotT: -0.07),
+        FoldVariant(frameAngle: -1.02, curveOffset:  0.08, phase: 5.0, phase2: 1.1,
+                    curveSign:  1, shearSign:  1, vortexSign: -1, pivotS:  0.00, pivotT:  0.09),
+        FoldVariant(frameAngle:  0.30, curveOffset: -0.13, phase: 4.4, phase2: 5.3,
+                    curveSign: -1, shearSign: -1, vortexSign:  1, pivotS: -0.08, pivotT: -0.02),
+    ]
+
+    /// Builds the six 64x64 grid variants for the given aspect ratio.
+    /// Each vertex stores the flat position A (slight overscan), the
+    /// folded position B (analytic ridge deformation), and its UV.
+    private func ensureGrid(aspect: Double) {
+        guard abs(aspect - gridAspect) > 0.001 || gridBuffers.isEmpty else { return }
+        gridAspect = aspect
+
+        let cells = 64
+        let vertsPerSide = cells + 1
+        let maxAxis = max(aspect, 1.0)
+
+        gridBuffers = Self.foldVariants.map { variant in
+            var vertices: [GridVertex] = []
+            vertices.reserveCapacity(vertsPerSide * vertsPerSide)
+            let cosF = cos(variant.frameAngle)
+            let sinF = sin(variant.frameAngle)
+
+            for row in 0..<vertsPerSide {
+                for col in 0..<vertsPerSide {
+                    let u = Double(col) / Double(cells)
+                    let v = Double(row) / Double(cells)
+
+                    // Flat position with a little overscan.
+                    let a = SIMD2<Float>(Float(-0.02 + 1.04 * u),
+                                         Float(-0.02 + 1.04 * v))
+
+                    // Centre-origin, long-axis-normalised coordinates.
+                    let px = (u - 0.5) * aspect / maxAxis
+                    let py = (v - 0.5) / maxAxis
+
+                    // Rotate into the ridge frame: s across, t along.
+                    var s = px * cosF - py * sinF
+                    var t = px * sinF + py * cosF
+
+                    // Ridge curve and signed distance to it.
+                    let curve = variant.curveOffset
+                        + 0.34 * cos(2.0 * t + variant.phase)
+                        + variant.curveSign * 0.13 * sin(1.25 * t + variant.phase2)
+                    let d = s - curve
+                    let focus = 0.16 + 0.77 * exp(-pow(t / 0.80, 2))
+
+                    // Pinch toward the ridge, compress along it, shear.
+                    s = s - focus * d * exp(-pow(d / 0.29, 2))
+                    t = t - 0.20 * t * focus * exp(-pow(d / 0.45, 2))
+                    s = s + variant.shearSign * 0.15 * tanh(s / 0.30)
+
+                    // Area-preserving vortex around a near-centre pivot.
+                    let relS = s - variant.pivotS
+                    let relT = t - variant.pivotT
+                    let r2 = relS * relS + relT * relT
+                    let theta = variant.vortexSign * 0.70 * exp(-r2 / pow(0.65, 2))
+                    let cosV = cos(theta)
+                    let sinV = sin(theta)
+                    s = variant.pivotS + relS * cosV - relT * sinV
+                    t = variant.pivotT + relS * sinV + relT * cosV
+
+                    // Back to screen space.
+                    let qx = s * cosF + t * sinF
+                    let qy = -s * sinF + t * cosF
+
+                    // Boundary envelope: edges stay put.
+                    let gx = 2 * u - 1
+                    let gy = 2 * v - 1
+                    let envelope = (1 - gx * gx) * (1 - gy * gy)
+                    let fx = px + (qx - px) * envelope
+                    let fy = py + (qy - py) * envelope
+
+                    let b = SIMD2<Float>(
+                        Float(fx * maxAxis / aspect + 0.5),
+                        Float(fy * maxAxis + 0.5))
+                    vertices.append(GridVertex(a: a, b: b,
+                                               uv: SIMD2<Float>(Float(u), Float(v))))
+                }
+            }
+
+            let buffer = device.makeBuffer(
+                bytes: vertices,
+                length: MemoryLayout<GridVertex>.stride * vertices.count,
+                options: .storageModeShared)!
+            return buffer
+        }
+
+        if gridIndexBuffer == nil {
+            var indices: [UInt32] = []
+            indices.reserveCapacity(cells * cells * 6)
+            for row in 0..<cells {
+                for col in 0..<cells {
+                    let i0 = UInt32(row * vertsPerSide + col)
+                    let i1 = i0 + 1
+                    let i2 = i0 + UInt32(vertsPerSide)
+                    let i3 = i2 + 1
+                    indices.append(contentsOf: [i0, i2, i1, i1, i2, i3])
+                }
+            }
+            gridIndexBuffer = device.makeBuffer(
+                bytes: indices,
+                length: MemoryLayout<UInt32>.stride * indices.count,
+                options: .storageModeShared)
+        }
+    }
+
     // MARK: MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        let drawableSize = view.drawableSize
+        guard drawableSize.width > 0, drawableSize.height > 0 else { return }
+        ensureIntermediates(drawableSize: drawableSize)
+        let aspect = Double(drawableSize.width / drawableSize.height)
+        ensureGrid(aspect: aspect)
+
         guard let drawable = view.currentDrawable,
-              let passDescriptor = view.currentRenderPassDescriptor,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor)
+              let viewPass = view.currentRenderPassDescriptor,
+              let texA = intermediateA,
+              let texB = intermediateB,
+              let indexBuffer = gridIndexBuffer,
+              !gridBuffers.isEmpty,
+              let commandBuffer = commandQueue.makeCommandBuffer()
         else { return }
 
         let now = CACurrentMediaTime()
-        let crossfade = Float(min(1, max(0, (now - crossfadeStart) / crossfadeDuration)))
-        let size = view.drawableSize
-        var uniforms = Uniforms(
-            time: Float(now - startTime),
-            aspect: Float(size.width / max(size.height, 1)),
-            crossfade: crossfade,
-            dim: dim,
-            shadowLift: shadowLift,
-            proceduralMix: proceduralMix,
-            saturation: 1.70,
-            avgR: averageColor.x,
-            avgG: averageColor.y,
-            avgB: averageColor.z,
-            hasImage: currentTexture == nil ? 0 : 1
-        )
+        let time = now - startTime
 
-        encoder.setRenderPipelineState(pipelineState)
-        encoder.setFragmentTexture(currentTexture ?? dummyTexture, index: 0)
-        encoder.setFragmentTexture(previousTexture ?? currentTexture ?? dummyTexture, index: 1)
-        encoder.setFragmentSamplerState(samplerState, index: 0)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        encoder.endEncoding()
+        // Breathing morph, ~22 s period; switch fold variant at each valley.
+        let morph = 0.5 * (sin(0.285 * time + 0.8) + 1)
+        let morphDelta = cos(0.285 * time + 0.8)
+        if previousMorphDelta < 0, morphDelta >= 0, morph < 0.05 {
+            gridVariant = (gridVariant + 1) % gridBuffers.count
+        }
+        previousMorphDelta = morphDelta
+
+        // Ease-out cubic crossfade over 0.8 s.
+        let fadeT = min(1, max(0, (now - crossfadeStart) / crossfadeDuration))
+        let easedFade = 1 - pow(1 - fadeT, 3)
+
+        // Layer transforms. Angles advance at the specified rates; the
+        // third layer's offset orbits with the first layer's angle.
+        let angle0 = 2 * Double.pi / 115 * time
+        let angle1 = 1.1 - 2 * Double.pi / 74 * time
+        let angle2 = 2.3 + 2 * Double.pi / 88 * time
+        let orbitX = 0.62 * cos(angle0) - 0.58 * sin(angle0)
+        let orbitY = 0.62 * sin(angle0) + 0.58 * cos(angle0)
+        var layers: [LayerUniform] = [
+            LayerUniform(angle: Float(angle0), scale: 1.45, offsetX: 0, offsetY: 0),
+            LayerUniform(angle: Float(angle1), scale: 0.84, offsetX: -0.28, offsetY: 0.18),
+            LayerUniform(angle: Float(angle2), scale: 0.80,
+                         offsetX: Float(orbitX), offsetY: Float(orbitY)),
+        ]
+        var compositeUniforms = CompositeUniforms(
+            time: Float(time), aspect: Float(aspect), crossfade: Float(easedFade))
+
+        // Pass 1: composite three rotating layers into texA.
+        if let encoder = commandBuffer.makeRenderCommandEncoder(
+            descriptor: passDescriptor(for: texA)) {
+            encoder.setRenderPipelineState(compositePipeline)
+            encoder.setVertexBytes(&layers,
+                                   length: MemoryLayout<LayerUniform>.stride * layers.count,
+                                   index: 0)
+            encoder.setVertexBytes(&compositeUniforms,
+                                   length: MemoryLayout<CompositeUniforms>.stride,
+                                   index: 1)
+            encoder.setFragmentBytes(&compositeUniforms,
+                                     length: MemoryLayout<CompositeUniforms>.stride,
+                                     index: 0)
+            encoder.setFragmentTexture(currentTexture, index: 0)
+            encoder.setFragmentTexture(previousTexture, index: 1)
+            encoder.setFragmentSamplerState(samplerState, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0,
+                                   vertexCount: 4, instanceCount: 3)
+            encoder.endEncoding()
+        }
+
+        // Pass 2: separable Gaussian blur, texA -> texB -> texA.
+        let longEdge = Double(max(intermediateSize.width, intermediateSize.height))
+        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.75)
+        let texelX = Float(1.0 / intermediateSize.width)
+        let texelY = Float(1.0 / intermediateSize.height)
+
+        func blurPass(from source: MTLTexture, to target: MTLTexture,
+                      directionX: Float, directionY: Float) {
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(
+                descriptor: passDescriptor(for: target)) else { return }
+            var uniforms = BlurUniforms(directionX: directionX, directionY: directionY,
+                                        texelX: texelX, texelY: texelY, sigma: sigma)
+            encoder.setRenderPipelineState(blurPipeline)
+            encoder.setFragmentTexture(source, index: 0)
+            encoder.setFragmentSamplerState(samplerState, index: 0)
+            encoder.setFragmentBytes(&uniforms,
+                                     length: MemoryLayout<BlurUniforms>.stride,
+                                     index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+        }
+        blurPass(from: texA, to: texB, directionX: 1, directionY: 0)
+        blurPass(from: texB, to: texA, directionX: 0, directionY: 1)
+
+        // Pass 3: fold mesh sampling the blurred texture to the drawable.
+        if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: viewPass) {
+            var meshUniforms = MeshUniforms(morph: Float(morph))
+            encoder.setRenderPipelineState(meshPipeline)
+            encoder.setVertexBuffer(gridBuffers[gridVariant], offset: 0, index: 0)
+            encoder.setVertexBytes(&meshUniforms,
+                                   length: MemoryLayout<MeshUniforms>.stride,
+                                   index: 1)
+            encoder.setFragmentTexture(texA, index: 0)
+            encoder.setFragmentSamplerState(samplerState, index: 0)
+            encoder.drawIndexedPrimitives(type: .triangle,
+                                          indexCount: 64 * 64 * 6,
+                                          indexType: .uint32,
+                                          indexBuffer: indexBuffer,
+                                          indexBufferOffset: 0)
+            encoder.endEncoding()
+        }
+
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
 
-    // MARK: - Shader
+    // MARK: - Shaders
 
     private static let shaderSource = """
     #include <metal_stdlib>
     using namespace metal;
 
-    struct Uniforms {
+    struct CompositeUniforms {
         float time;
         float aspect;
         float crossfade;
-        float dim;
-        float shadowLift;
-        float proceduralMix;
-        float saturation;
-        float avgR;
-        float avgG;
-        float avgB;
-        float hasImage;
+        float pad;
     };
 
-    struct VertexOut {
+    struct LayerUniform {
+        float angle;
+        float scale;
+        float offsetX;
+        float offsetY;
+    };
+
+    struct BlurUniforms {
+        float directionX;
+        float directionY;
+        float texelX;
+        float texelY;
+        float sigma;
+        float pad0;
+        float pad1;
+        float pad2;
+    };
+
+    struct MeshUniforms {
+        float morph;
+        float pad0;
+        float pad1;
+        float pad2;
+    };
+
+    struct GridVertex {
+        float2 a;
+        float2 b;
+        float2 uv;
+    };
+
+    struct CompositeOut {
+        float4 position [[position]];
+        float2 uv;
+        float layer;
+    };
+
+    struct FullscreenOut {
         float4 position [[position]];
         float2 uv;
     };
 
-    vertex VertexOut backdropVertex(uint vertexID [[vertex_id]]) {
-        float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
-        VertexOut out;
+    struct MeshOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    static float2 rotate2D(float2 p, float angle) {
+        float c = cos(angle);
+        float s = sin(angle);
+        return float2(p.x * c - p.y * s, p.x * s + p.y * c);
+    }
+
+    // Pass 1: one rotating artwork quad per instance, opaque overwrite.
+    vertex CompositeOut compositeVertex(uint vertexID [[vertex_id]],
+                                        uint instanceID [[instance_id]],
+                                        constant LayerUniform *layers [[buffer(0)]],
+                                        constant CompositeUniforms &u [[buffer(1)]]) {
+        float2 corners[4] = {
+            float2(-0.5, -0.5), float2(0.5, -0.5),
+            float2(-0.5,  0.5), float2(0.5,  0.5)
+        };
+        LayerUniform layer = layers[instanceID];
+        float2 corner = corners[vertexID];
+
+        // Long-axis-normalised centred space, y pointing down.
+        float2 p = rotate2D(corner * layer.scale, layer.angle)
+                 + float2(layer.offsetX, layer.offsetY);
+        float maxAxis = max(u.aspect, 1.0);
+        float2 ndc = float2(p.x * 2.0 * maxAxis / u.aspect,
+                            -p.y * 2.0 * maxAxis);
+
+        CompositeOut out;
+        out.position = float4(ndc, 0.0, 1.0);
+        out.uv = corner + 0.5;
+        out.layer = float(instanceID);
+        return out;
+    }
+
+    fragment float4 compositeFragment(CompositeOut in [[stage_in]],
+                                      texture2d<float> currentTex [[texture(0)]],
+                                      texture2d<float> previousTex [[texture(1)]],
+                                      sampler texSampler [[sampler(0)]],
+                                      constant CompositeUniforms &u [[buffer(0)]]) {
+        float3 current = currentTex.sample(texSampler, in.uv).rgb;
+        float3 previous = previousTex.sample(texSampler, in.uv).rgb;
+        float3 color = mix(previous, current, u.crossfade);
+
+        // Per-layer dim, then saturation, keeping headroom in fp16.
+        color = mix(color, float3(0.0), 0.30 + 0.008 * in.layer);
+        float lum = dot(color, float3(0.2126, 0.7152, 0.0722));
+        color = mix(float3(lum), color, 1.80);
+        color = clamp(color, -1.0, 2.5);
+        return float4(color, 1.0);
+    }
+
+    vertex FullscreenOut fullscreenVertex(uint vertexID [[vertex_id]]) {
+        float2 positions[3] = {
+            float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0)
+        };
+        FullscreenOut out;
         out.position = float4(positions[vertexID], 0.0, 1.0);
         out.uv = positions[vertexID] * 0.5 + 0.5;
         out.uv.y = 1.0 - out.uv.y;
+        return out;
+    }
+
+    static float4 sampleOrZero(texture2d<float> tex, sampler s, float2 uv) {
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            return float4(0.0);
+        }
+        return tex.sample(s, uv);
+    }
+
+    // Pass 2: one direction of the separable Gaussian. Taps step by two
+    // texels out to 3 sigma; out-of-bounds taps contribute zero (alpha
+    // included) while still counting toward the weight normalisation,
+    // so edges fade in alpha for the final un-premultiply.
+    fragment float4 blurFragment(FullscreenOut in [[stage_in]],
+                                 texture2d<float> tex [[texture(0)]],
+                                 sampler texSampler [[sampler(0)]],
+                                 constant BlurUniforms &u [[buffer(0)]]) {
+        float2 step = float2(u.directionX * u.texelX,
+                             u.directionY * u.texelY);
+        float radius = ceil(3.0 * u.sigma);
+        float4 sum = float4(0.0);
+        float weightSum = 0.0;
+        for (float i = -radius; i <= radius; i += 2.0) {
+            float w = exp(-(i * i) / (2.0 * u.sigma * u.sigma));
+            sum += w * sampleOrZero(tex, texSampler, in.uv + step * i);
+            weightSum += w;
+        }
+        return sum / weightSum;
+    }
+
+    // Pass 3: fold mesh. Vertices breathe between the flat layout
+    // (expanded to roughly the folded extent) and the folded layout.
+    vertex MeshOut meshVertex(uint vertexID [[vertex_id]],
+                              const device GridVertex *vertices [[buffer(0)]],
+                              constant MeshUniforms &u [[buffer(1)]]) {
+        GridVertex vertex = vertices[vertexID];
+        float2 flatExpanded = 0.5 + (vertex.a - 0.5) * 1.10;
+        float2 pos = mix(flatExpanded, vertex.b, u.morph);
+        MeshOut out;
+        out.position = float4(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
+        out.uv = vertex.uv;
         return out;
     }
 
@@ -314,127 +710,29 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         return fract(p.x * p.y);
     }
 
-    static float valueNoise(float2 p) {
-        float2 i = floor(p);
-        float2 f = fract(p);
-        float2 u = f * f * (3.0 - 2.0 * f);
-        float a = hash21(i);
-        float b = hash21(i + float2(1.0, 0.0));
-        float c = hash21(i + float2(0.0, 1.0));
-        float d = hash21(i + float2(1.0, 1.0));
-        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-    }
+    fragment float4 meshFragment(MeshOut in [[stage_in]],
+                                 texture2d<float> tex [[texture(0)]],
+                                 sampler texSampler [[sampler(0)]]) {
+        float4 sampled = tex.sample(texSampler, in.uv);
+        float3 color = sampled.rgb / max(sampled.a, 0.001);
 
-    static float fbm(float2 p) {
-        float value = 0.0;
-        float amplitude = 0.5;
-        for (int i = 0; i < 4; i++) {
-            value += amplitude * valueNoise(p);
-            p = p * 2.03 + float2(17.3, 9.1);
-            amplitude *= 0.5;
-        }
-        return value;
-    }
+        // Uniform shadow lift.
+        color = mix(color, float3(1.0), 0.08);
 
-    static float2 rotate2D(float2 p, float angle) {
-        float c = cos(angle);
-        float s = sin(angle);
-        return float2(p.x * c - p.y * s, p.x * s + p.y * c);
-    }
+        // Reinhard knee above 0.85, approaching 1.0 asymptotically.
+        float3 over = max(color - 0.85, 0.0);
+        color = min(color, 0.85) + over / (1.0 + over / 0.15);
 
-    // One artwork layer: rotated, zoomed, heavily blurred via mip bias.
-    static float3 sampleLayer(texture2d<float> tex, sampler s, float2 p,
-                              float angle, float zoom, float2 offset) {
-        float2 q = rotate2D(p, angle) * zoom + offset;
-        float2 uv = q + 0.5;
-        return tex.sample(s, uv, bias(1.8)).rgb;
-    }
-
-    static float3 renderArtwork(texture2d<float> tex, sampler s, float2 p, float time) {
-        // Fold-like domain warp so the image flows like silk.
-        float2 warp = float2(
-            fbm(p * 1.7 + float2(time * 0.045, 0.0)),
-            fbm(p * 1.7 + float2(5.2, 1.3) - float2(0.0, time * 0.038))
-        ) - 0.5;
-        float2 q = p + warp * 0.38;
-
-        float3 layerA = sampleLayer(tex, s, q,  time * 0.030,        0.62, float2(0.00, 0.00));
-        float3 layerB = sampleLayer(tex, s, q, -time * 0.022 + 2.1,  0.78, float2(0.13, -0.09));
-        float3 layerC = sampleLayer(tex, s, q,  time * 0.016 + 4.2,  0.50, float2(-0.10, 0.12));
-        return layerA * 0.45 + layerB * 0.33 + layerC * 0.22;
-    }
-
-    // Procedural drifting light spots, tinted by the artwork average colour.
-    static float3 renderProcedural(float2 p, float time, float3 avg) {
-        float3 tint = avg;
-        float lum = dot(tint, float3(0.2126, 0.7152, 0.0722));
-        if (lum < 0.08) {
-            tint = float3(0.16, 0.30, 0.48);
-        } else {
-            tint = clamp(tint * (0.55 / max(lum, 0.001)), 0.0, 1.0);
-        }
-        float3 paletteA = mix(float3(0.10, 0.45, 0.55), tint, 0.55);
-        float3 paletteB = mix(float3(0.55, 0.22, 0.48), tint.bgr, 0.45);
-        float3 paletteC = mix(float3(0.65, 0.42, 0.16), tint.grb, 0.40);
-
-        float2 cA = float2(sin(time * 0.11) * 0.45, cos(time * 0.09) * 0.32);
-        float2 cB = float2(cos(time * 0.08 + 2.0) * 0.50, sin(time * 0.10 + 1.0) * 0.36);
-        float2 cC = float2(sin(time * 0.07 + 4.0) * 0.40, cos(time * 0.12 + 3.0) * 0.30);
-
-        float3 color = float3(0.03, 0.04, 0.06);
-        color += paletteA * exp(-dot(p - cA, p - cA) * 2.6) * 0.85;
-        color += paletteB * exp(-dot(p - cB, p - cB) * 3.2) * 0.75;
-        color += paletteC * exp(-dot(p - cC, p - cC) * 4.0) * 0.55;
-        return color;
-    }
-
-    fragment float4 backdropFragment(VertexOut in [[stage_in]],
-                                     texture2d<float> currentTex [[texture(0)]],
-                                     texture2d<float> previousTex [[texture(1)]],
-                                     sampler texSampler [[sampler(0)]],
-                                     constant Uniforms &u [[buffer(0)]]) {
-        float2 p = (in.uv - 0.5) * float2(u.aspect, 1.0);
-
-        float3 color;
-        if (u.hasImage > 0.5) {
-            float3 current = renderArtwork(currentTex, texSampler, p, u.time);
-            float3 previous = renderArtwork(previousTex, texSampler, p, u.time);
-            float t = u.crossfade * u.crossfade * (3.0 - 2.0 * u.crossfade);
-            color = mix(previous, current, t);
-        } else {
-            color = float3(0.0);
-        }
-
-        float3 procedural = renderProcedural(p, u.time, float3(u.avgR, u.avgG, u.avgB));
-        color = mix(color, procedural, u.proceduralMix);
-
-        // Silk fold lighting: ridges of the warp field catch light,
-        // valleys fall into shade, which is what makes the folds read.
-        float e = 0.035;
-        float hx = fbm((p + float2(e, 0.0)) * 1.7 + float2(u.time * 0.045, 0.0))
-                 - fbm((p - float2(e, 0.0)) * 1.7 + float2(u.time * 0.045, 0.0));
-        float hy = fbm((p + float2(0.0, e)) * 1.7 + float2(5.2, 1.3) - float2(0.0, u.time * 0.038))
-                 - fbm((p - float2(0.0, e)) * 1.7 + float2(5.2, 1.3) - float2(0.0, u.time * 0.038));
-        float3 foldNormal = normalize(float3(-hx * 6.0, -hy * 6.0, 1.0));
-        float3 lightDir = normalize(float3(-0.45, 0.65, 0.75));
-        float diffuse = max(dot(foldNormal, lightDir), 0.0);
-        float spec = pow(max(dot(reflect(-lightDir, foldNormal), float3(0.0, 0.0, 1.0)), 0.0), 24.0);
-        color *= 0.72 + 0.55 * diffuse;
-        color += spec * 0.10;
-
-        // Colour grade: saturation, dim, shadow lift, soft highlight cap.
+        // Near-white tanh ceiling: luminance above 0.66 compresses
+        // toward roughly 0.72, preserving hue by scaling.
         float lum = dot(color, float3(0.2126, 0.7152, 0.0722));
-        color = mix(float3(lum), color, u.saturation);
-        color *= (1.0 - u.dim);
-        float liftWeight = pow(1.0 - clamp(lum, 0.0, 1.0), 2.0);
-        color = mix(color, float3(1.0), u.shadowLift * liftWeight);
-        color = mix(color, 0.72 + (color - 0.72) * 0.25,
-                    smoothstep(0.72, 0.95, color));
+        if (lum > 0.66) {
+            float capped = 0.66 + 0.06 * tanh((lum - 0.66) / 0.06);
+            color *= capped / lum;
+        }
 
-        // Dither to hide 8-bit banding in the gradients.
-        float dither = (hash21(in.position.xy) - 0.5) / 255.0;
-        color += dither;
-
+        // Brightness 1.0, then dither to hide 8-bit banding.
+        color += (hash21(in.position.xy) - 0.5) / 255.0;
         return float4(clamp(color, 0.0, 1.0), 1.0);
     }
     """
