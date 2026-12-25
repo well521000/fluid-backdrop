@@ -23,7 +23,8 @@ struct BackdropView: UIViewRepresentable {
         view.device = context.coordinator.renderer.device
         view.delegate = context.coordinator.renderer
         view.colorPixelFormat = .rgba16Float
-        view.colorspace = CGColorSpace(name: CGColorSpace.extendedSRGB)
+        (view.layer as? CAMetalLayer)?.colorspace =
+            CGColorSpace(name: CGColorSpace.extendedSRGB)
         view.framebufferOnly = true
         view.clearColor = MTLClearColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1)
         view.preferredFramesPerSecond = 60
