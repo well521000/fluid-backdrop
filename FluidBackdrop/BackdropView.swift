@@ -70,7 +70,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     private var gridBuffers: [MTLBuffer] = []
     private var gridIndexBuffer: MTLBuffer?
     private var gridAspect: Double = 0
-    private var gridVariant = 0
+    private var gridVariant = Int.random(in: 1...5)
     private var previousMorphDelta: Double = 0
 
     private struct CompositeUniforms {
@@ -298,118 +298,142 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
     // MARK: Fold mesh generation
 
-    private struct FoldVariant {
-        var frameAngle: Double
-        var curveOffset: Double
-        var phase: Double
-        var phase2: Double
-        var curveSign: Double
-        var shearSign: Double
-        var vortexSign: Double
-        var pivotS: Double
-        var pivotT: Double
+    /// Deforms one B-base point for a fold variant. Coordinates are in
+    /// "screen" space where the visible rect is [0,1]^2 and the B base
+    /// spans [-0.14, 1.14]^2, so folds flow off the edges instead of
+    /// being pinned at the border. Each variant defines a ridge curve;
+    /// material is pinched toward it, compressed along it, sheared
+    /// along it, then swirled by a Gaussian vortex.
+    private static func foldPoint(variant: Int, x: Double, y: Double) -> (Double, Double) {
+        let cx = x - 0.5
+        let cy = y - 0.5
+        let root2 = sqrt(2.0)
+
+        // Ridge frame: s across the ridge, t along it; ridge value sc(t),
+        // focus F(t) in [0,1] peaking where the fold is strongest.
+        var s: Double, t: Double, sc: Double, focus: Double
+        var tau: Double  // along-ridge coordinate used for compression
+        switch variant {
+        case 0: // diagonal rising
+            s = (cx + cy) / root2; t = (cx - cy) / root2; tau = t + 0.10
+            sc = -0.15 + 0.33 * cos(1.95 * tau) + 0.12 * sin(1.15 * tau)
+            focus = exp(-pow(tau / 0.84, 2))
+        case 1: // diagonal falling
+            s = (cx - cy) / root2; t = (cx + cy) / root2; tau = t + 0.08
+            sc = -0.13 + 0.32 * cos(1.90 * tau) - 0.13 * sin(1.15 * tau)
+            focus = exp(-pow(tau / 0.82, 2))
+        case 2: // lower bowl: across = y, along = x
+            s = y; t = x; tau = x - 0.46
+            sc = 0.32 + 0.36 * cos(2.05 * tau) - 0.15 * (x - 0.50)
+            focus = exp(-pow(tau / 0.76, 2))
+        case 3: // upper dome
+            s = y; t = x; tau = x - 0.52
+            sc = 0.68 - 0.36 * cos(2.05 * tau) + 0.16 * (0.50 - x)
+            focus = exp(-pow(tau / 0.76, 2))
+        case 4: // double-focus diagonal
+            s = (cx + cy) / root2; t = (cx - cy) / root2; tau = t
+            sc = 0.32 * sin(2.15 * t + 0.25) - 0.06 * cos(1.20 * t)
+            focus = min(1.0, exp(-pow((t + 0.44) / 0.48, 2))
+                           + exp(-pow((t - 0.42) / 0.48, 2)))
+        default: // vertical current: across = x, along = y
+            s = x; t = y; tau = y - 0.48
+            sc = 0.36 + 0.34 * cos(2.15 * tau) - 0.13 * sin(1.35 * tau)
+            focus = exp(-pow(tau / 0.82, 2))
+        }
+
+        let d = s - sc
+        let strength = variant == 4 ? 0.18 + 0.75 * focus
+                                    : 0.16 + 0.77 * focus
+        // Pinch across the ridge; compress along it (parallel, raw d).
+        let s1 = s - strength * d * exp(-pow(d / 0.29, 2))
+        var t1: Double
+        if variant == 4 {
+            t1 = t - 0.16 * sin(2.1 * t) * focus * exp(-pow(d / 0.45, 2))
+        } else {
+            t1 = t - 0.20 * tau * focus * exp(-pow(d / 0.45, 2))
+        }
+        // Shear: slide along the ridge as a function of across position.
+        let shearSign: Double = (variant == 0 || variant == 2 || variant == 4) ? 1 : -1
+        let shearAmount = (variant == 2 || variant == 3 || variant == 5) ? 0.16 : 0.15
+        let shearArg: Double
+        switch variant {
+        case 2: shearArg = (s1 - 0.50) / 0.30
+        case 3: shearArg = (s1 - 0.46) / 0.30
+        case 5: shearArg = (s1 - 0.48) / 0.30
+        default: shearArg = s1 / 0.30
+        }
+        t1 += shearSign * shearAmount * tanh(shearArg)
+
+        // Back to screen space.
+        var qx: Double, qy: Double
+        switch variant {
+        case 0, 4:
+            qx = 0.5 + (s1 + t1) / root2
+            qy = 0.5 + (s1 - t1) / root2
+        case 1:
+            qx = 0.5 + (s1 + t1) / root2
+            qy = 0.5 + (t1 - s1) / root2
+        case 2, 3:
+            qx = t1; qy = s1
+        default:
+            qx = s1; qy = t1
+        }
+
+        // Gaussian vortex around an off-centre pivot.
+        let pivots: [(Double, Double, Double, Double)] = [
+            (0.38, 0.54, 0.70, 0.65), (0.58, 0.46, -0.70, 0.65),
+            (0.48, 0.56, 0.66, 0.66), (0.50, 0.44, -0.66, 0.66),
+            (0.44, 0.52, 0.66, 0.68), (0.54, 0.52, 0.74, 0.65),
+        ]
+        let (pvx, pvy, amp, radius) = pivots[variant]
+        let rx = qx - pvx
+        let ry = qy - pvy
+        let theta = amp * exp(-(rx * rx + ry * ry) / (radius * radius))
+        let cosT = cos(theta)
+        let sinT = sin(theta)
+        qx = pvx + rx * cosT - ry * sinT
+        qy = pvy + rx * sinT + ry * cosT
+        return (qx, qy)
     }
 
-    private static let foldVariants: [FoldVariant] = [
-        FoldVariant(frameAngle:  0.00, curveOffset:  0.05, phase: 0.4, phase2: 1.7,
-                    curveSign:  1, shearSign:  1, vortexSign:  1, pivotS:  0.04, pivotT: -0.03),
-        FoldVariant(frameAngle:  0.55, curveOffset: -0.10, phase: 2.1, phase2: 0.3,
-                    curveSign: -1, shearSign: -1, vortexSign: -1, pivotS: -0.06, pivotT:  0.05),
-        FoldVariant(frameAngle: -0.48, curveOffset:  0.12, phase: 3.6, phase2: 2.9,
-                    curveSign:  1, shearSign: -1, vortexSign:  1, pivotS:  0.08, pivotT:  0.06),
-        FoldVariant(frameAngle:  1.05, curveOffset: -0.04, phase: 1.2, phase2: 4.1,
-                    curveSign: -1, shearSign:  1, vortexSign: -1, pivotS: -0.03, pivotT: -0.07),
-        FoldVariant(frameAngle: -1.02, curveOffset:  0.08, phase: 5.0, phase2: 1.1,
-                    curveSign:  1, shearSign:  1, vortexSign: -1, pivotS:  0.00, pivotT:  0.09),
-        FoldVariant(frameAngle:  0.30, curveOffset: -0.13, phase: 4.4, phase2: 5.3,
-                    curveSign: -1, shearSign: -1, vortexSign:  1, pivotS: -0.08, pivotT: -0.02),
-    ]
-
-    /// Builds the six 64x64 grid variants for the given aspect ratio.
-    /// Each vertex stores the flat position A (slight overscan), the
-    /// folded position B (analytic ridge deformation), and its UV.
+    /// Builds the six 64x64 grid variants. A spans [-0.02, 1.02]^2;
+    /// the B base spans [-0.14, 1.14]^2 and is the fold input, so
+    /// morphing expands and crops rather than shrinking. Aspect does
+    /// not enter the grid.
     private func ensureGrid(aspect: Double) {
         guard abs(aspect - gridAspect) > 0.001 || gridBuffers.isEmpty else { return }
         gridAspect = aspect
 
         let cells = 64
         let vertsPerSide = cells + 1
-        let maxAxis = max(aspect, 1.0)
 
-        gridBuffers = Self.foldVariants.map { variant in
+        gridBuffers = (0..<6).map { variant in
             var vertices: [GridVertex] = []
             vertices.reserveCapacity(vertsPerSide * vertsPerSide)
-            let cosF = cos(variant.frameAngle)
-            let sinF = sin(variant.frameAngle)
-
             for row in 0..<vertsPerSide {
                 for col in 0..<vertsPerSide {
                     let u = Double(col) / Double(cells)
                     let v = Double(row) / Double(cells)
-
-                    // Flat position with a little overscan.
                     let a = SIMD2<Float>(Float(-0.02 + 1.04 * u),
                                          Float(-0.02 + 1.04 * v))
-
-                    // Centre-origin coordinates, each axis normalised to
-                    // -0.5...0.5 so the ridge curve (amplitude ~0.34)
-                    // actually crosses a portrait screen instead of
-                    // sitting off-screen in long-axis space.
-                    _ = aspect
-                    _ = maxAxis
-                    let px = u - 0.5
-                    let py = v - 0.5
-
-                    // Rotate into the ridge frame: s across, t along.
-                    var s = px * cosF - py * sinF
-                    var t = px * sinF + py * cosF
-
-                    // Ridge curve and signed distance to it.
-                    // Amplitude kept small enough that the ridge stays
-                    // on-screen (s in -0.5...0.5) instead of hugging an edge.
-                    let curve = variant.curveOffset * 0.5
-                        + 0.20 * cos(2.0 * t + variant.phase)
-                        + variant.curveSign * 0.08 * sin(1.25 * t + variant.phase2)
-                    let d = s - curve
-                    let focus = 0.16 + 0.77 * exp(-pow(t / 0.80, 2))
-
-                    // Pinch toward the ridge, compress along it, shear.
-                    s = s - focus * d * exp(-pow(d / 0.18, 2))
-                    t = t - 0.20 * t * focus * exp(-pow(d / 0.45, 2))
-                    s = s + variant.shearSign * 0.15 * tanh(s / 0.30)
-
-                    // Area-preserving vortex around a near-centre pivot.
-                    let relS = s - variant.pivotS
-                    let relT = t - variant.pivotT
-                    let r2 = relS * relS + relT * relT
-                    let theta = variant.vortexSign * 0.70 * exp(-r2 / pow(0.65, 2))
-                    let cosV = cos(theta)
-                    let sinV = sin(theta)
-                    s = variant.pivotS + relS * cosV - relT * sinV
-                    t = variant.pivotT + relS * sinV + relT * cosV
-
-                    // Back to screen space.
-                    let qx = s * cosF + t * sinF
-                    let qy = -s * sinF + t * cosF
-
-                    // Boundary envelope: edges stay put.
+                    let bx = -0.14 + 1.28 * u
+                    let by = -0.14 + 1.28 * v
+                    let (qx, qy) = Self.foldPoint(variant: variant, x: bx, y: by)
                     let gx = 2 * u - 1
                     let gy = 2 * v - 1
                     let envelope = (1 - gx * gx) * (1 - gy * gy)
-                    let fx = px + (qx - px) * envelope
-                    let fy = py + (qy - py) * envelope
-
-                    let b = SIMD2<Float>(Float(fx + 0.5), Float(fy + 0.5))
-                    vertices.append(GridVertex(a: a, b: b,
-                                               uv: SIMD2<Float>(Float(u), Float(v))))
+                    let fx = bx + (qx - bx) * envelope
+                    let fy = by + (qy - by) * envelope
+                    vertices.append(GridVertex(
+                        a: a,
+                        b: SIMD2<Float>(Float(fx), Float(fy)),
+                        uv: SIMD2<Float>(Float(u), Float(v))))
                 }
             }
-
-            let buffer = device.makeBuffer(
+            return device.makeBuffer(
                 bytes: vertices,
                 length: MemoryLayout<GridVertex>.stride * vertices.count,
                 options: .storageModeShared)!
-            return buffer
         }
 
         if gridIndexBuffer == nil {
@@ -421,7 +445,12 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                     let i1 = i0 + 1
                     let i2 = i0 + UInt32(vertsPerSide)
                     let i3 = i2 + 1
-                    indices.append(contentsOf: [i0, i2, i1, i1, i2, i3])
+                    // Checkerboard-alternating diagonals.
+                    if (row + col) % 2 == 0 {
+                        indices.append(contentsOf: [i0, i2, i1, i1, i2, i3])
+                    } else {
+                        indices.append(contentsOf: [i0, i2, i3, i0, i3, i1])
+                    }
                 }
             }
             gridIndexBuffer = device.makeBuffer(
@@ -468,7 +497,11 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
             : 0.5 * (sin(0.285 * time + 0.8) + 1)
         let morphDelta = cos(0.285 * time + 0.8)
         if previousMorphDelta < 0, morphDelta >= 0, morph < 0.05 {
-            gridVariant = (gridVariant + 1) % gridBuffers.count
+            var next = gridVariant
+            while next == gridVariant {
+                next = Int.random(in: 0..<gridBuffers.count)
+            }
+            gridVariant = next
         }
         previousMorphDelta = morphDelta
 
@@ -478,14 +511,14 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
         // Layer transforms. Angles advance at the specified rates; the
         // third layer's offset orbits with the first layer's angle.
-        let angle0 = 2 * Double.pi / 115 * time
-        let angle1 = 1.1 - 2 * Double.pi / 74 * time
-        let angle2 = 2.3 + 2 * Double.pi / 88 * time
-        let orbitX = 0.62 * cos(angle0) - 0.58 * sin(angle0)
-        let orbitY = 0.62 * sin(angle0) + 0.58 * cos(angle0)
+        let angle0 = -2 * Double.pi / 115 * time
+        let angle1 = -1.1 + 2 * Double.pi / 74 * time
+        let angle2 = -2.3 - 2 * Double.pi / 88 * time
+        let orbitX = 0.31 * cos(angle0) + 0.29 * sin(angle0)
+        let orbitY = 0.31 * sin(angle0) - 0.29 * cos(angle0)
         var layers: [LayerUniform] = [
             LayerUniform(angle: Float(angle0), scale: 1.45, offsetX: 0, offsetY: 0),
-            LayerUniform(angle: Float(angle1), scale: 0.84, offsetX: -0.28, offsetY: 0.18),
+            LayerUniform(angle: Float(angle1), scale: 0.84, offsetX: -0.14, offsetY: -0.09),
             LayerUniform(angle: Float(angle2), scale: 0.80,
                          offsetX: Float(orbitX), offsetY: Float(orbitY)),
         ]
@@ -517,7 +550,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         let longEdge = Double(max(intermediateSize.width, intermediateSize.height))
         // Tuned down from the reference 0.75: at 0.75 the fold ridge's
         // compressed colour boundary was blurred away entirely.
-        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.38)
+        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.75)
         let texelX = Float(1.0 / intermediateSize.width)
         let texelY = Float(1.0 / intermediateSize.height)
 
@@ -715,8 +748,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                               const device GridVertex *vertices [[buffer(0)]],
                               constant MeshUniforms &u [[buffer(1)]]) {
         GridVertex gv = vertices[vertexID];
-        float2 flatExpanded = 0.5 + (gv.a - 0.5) * 1.10;
-        float2 pos = mix(flatExpanded, gv.b, u.morph);
+        float2 pos = mix(gv.a, gv.b, u.morph);
         MeshOut out;
         out.position = float4(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
         out.uv = gv.uv;
@@ -735,12 +767,25 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         float4 sampled = tex.sample(texSampler, in.uv);
         float3 color = sampled.rgb / max(sampled.a, 0.001);
 
-        // Uniform shadow lift.
-        color = mix(color, float3(1.0), 0.08);
+        // Uniform shadow lift, then clamp negatives.
+        color = max(mix(color, float3(1.0), 0.08), 0.0);
 
         // Reinhard knee above 0.85, approaching 1.0 asymptotically.
         float3 over = max(color - 0.85, 0.0);
         color = min(color, 0.85) + over / (1.0 + over / 0.15);
+
+        // Warm-red rollback: smoky terracotta instead of clipped tomato.
+        float warmMask = smoothstep(0.08, 0.35, color.r - color.b)
+                       * (1.0 - smoothstep(0.06, 0.28, color.b - color.g));
+        float redExcess = max(color.r - max(color.g, color.b), 0.0);
+        float warmT = warmMask * smoothstep(0.16, 0.62, redExcess);
+        color.r -= 0.42 * redExcess * warmT;
+        color.g += 0.042 * warmT;
+        color.b += 0.036 * warmT;
+
+        // Electric-blue rollback at extreme excess only.
+        float blueExcess = max(color.b - max(color.r, color.g), 0.0);
+        color.b -= 0.18 * blueExcess * smoothstep(0.50, 0.90, blueExcess);
 
         // Near-white tanh ceiling: luminance above 0.66 compresses
         // toward roughly 0.72, preserving hue by scaling.
