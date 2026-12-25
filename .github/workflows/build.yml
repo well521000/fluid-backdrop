@@ -86,7 +86,18 @@ jobs:
           xcrun simctl boot "$DEVICE" || true
           # Wait until the simulator fully finishes booting (SpringBoard up),
           # otherwise screenshots catch the Apple-logo boot screen.
-          timeout 240 xcrun simctl bootstatus "$DEVICE" -b || true
+          # macOS has no `timeout` command; run bootstatus in background
+          # and give it up to 240s.
+          xcrun simctl bootstatus "$DEVICE" -b &
+          BOOT_PID=$!
+          for i in $(seq 1 120); do
+            if ! kill -0 "$BOOT_PID" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          kill "$BOOT_PID" 2>/dev/null || true
+          wait "$BOOT_PID" 2>/dev/null || true
+          echo "bootstatus done"
+          xcrun simctl list devices | grep "$DEVICE" || true
           sleep 5
           xcrun simctl install "$DEVICE" "$APP"
           (xcrun simctl launch --console-pty "$DEVICE" com.wl.fluidbackdrop > launch.log 2>&1 &)
