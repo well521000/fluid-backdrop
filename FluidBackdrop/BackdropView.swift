@@ -112,6 +112,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     }
 
     override init() {
+        NSLog("BackdropRenderer init start")
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {
             fatalError("Metal is not available on this device")
@@ -162,6 +163,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         previousTexture = fallbackTexture
 
         super.init()
+        NSLog("BackdropRenderer init done")
     }
 
     // MARK: Image intake
@@ -428,7 +430,14 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    private var didLogFirstDraw = false
+
     func draw(in view: MTKView) {
+        if !didLogFirstDraw {
+            didLogFirstDraw = true
+            NSLog("BackdropRenderer first draw, drawableSize=%@",
+                  NSStringFromCGSize(view.drawableSize))
+        }
         let drawableSize = view.drawableSize
         guard drawableSize.width > 0, drawableSize.height > 0 else { return }
         ensureIntermediates(drawableSize: drawableSize)
