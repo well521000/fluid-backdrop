@@ -65,7 +65,7 @@ jobs:
             build 2>&1 | tee build-simulator.log
 
       - name: Run in simulator and screenshot
-        timeout-minutes: 4
+        timeout-minutes: 8
         continue-on-error: true
         run: |
           APP=$(find build/Build/Products -name "FluidBackdrop.app" -maxdepth 3 | head -1)
@@ -84,15 +84,13 @@ jobs:
           ")
           echo "Device: $DEVICE"
           xcrun simctl boot "$DEVICE" || true
-          for i in $(seq 1 30); do
-            STATE=$(xcrun simctl list devices | grep "$DEVICE" | grep -o "(Booted)" || true)
-            if [ -n "$STATE" ]; then break; fi
-            sleep 2
-          done
-          sleep 3
+          # Wait until the simulator fully finishes booting (SpringBoard up),
+          # otherwise screenshots catch the Apple-logo boot screen.
+          timeout 240 xcrun simctl bootstatus "$DEVICE" -b || true
+          sleep 5
           xcrun simctl install "$DEVICE" "$APP"
           (xcrun simctl launch --console-pty "$DEVICE" com.wl.fluidbackdrop > launch.log 2>&1 &)
-          sleep 8
+          sleep 10
           echo "--- launch.log ---"
           cat launch.log || true
           echo "--- running check ---"
