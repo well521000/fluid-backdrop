@@ -1,27 +1,3 @@
-2026-12-25 13:18:51.748 FluidBackdrop[4780:18999] BackdropRenderer init start
-FluidBackdrop/BackdropView.swift:127: Fatal error: Shader compile failed: Error Domain=MTLLibraryErrorDomain Code=3 "program_source:151:23: error: expected unqualified-id
-    GridVertex vertex = vertices[vertexID];
-                      ^
-program_source:152:34: error: expected expression
-    float2 flatExpanded = 0.5 + (vertex.a - 0.5) * 1.10;
-                                 ^
-program_source:153:36: error: expected expression
-    float2 pos = mix(flatExpanded, vertex.b, u.morph);
-                                   ^
-program_source:156:14: error: expected expression
-    out.uv = vertex.uv;
-             ^
-" UserInfo={NSLocalizedDescription=program_source:151:23: error: expected unqualified-id
-    GridVertex vertex = vertices[vertexID];
-                      ^
-program_source:152:34: error: expected expression
-    float2 flatExpanded = 0.5 + (vertex.a - 0.5) * 1.10;
-                                 ^
-program_source:153:36: error: expected expression
-    float2 pos = mix(flatExpanded, vertex.b, u.morph);
-                                   ^
-program_source:156:14: error: expected expression
-    out.uv = vertex.uv;
-             ^
-}
-com.wl.fluidbackdrop: 4780
+2026-12-25 13:47:38.192 FluidBackdrop[5350:19857] BackdropRenderer init start
+2026-12-25 13:47:39.473 FluidBackdrop[5350:19857] BackdropRenderer init done
+2026-12-25 13:47:39.641 FluidBackdrop[5350:19857] BackdropRenderer first draw, drawableSize=1206.000000 x 2622.000000
