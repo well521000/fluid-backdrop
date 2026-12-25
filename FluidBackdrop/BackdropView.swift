@@ -704,12 +704,12 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     vertex MeshOut meshVertex(uint vertexID [[vertex_id]],
                               const device GridVertex *vertices [[buffer(0)]],
                               constant MeshUniforms &u [[buffer(1)]]) {
-        GridVertex vertex = vertices[vertexID];
-        float2 flatExpanded = 0.5 + (vertex.a - 0.5) * 1.10;
-        float2 pos = mix(flatExpanded, vertex.b, u.morph);
+        GridVertex gv = vertices[vertexID];
+        float2 flatExpanded = 0.5 + (gv.a - 0.5) * 1.10;
+        float2 pos = mix(flatExpanded, gv.b, u.morph);
         MeshOut out;
         out.position = float4(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
-        out.uv = vertex.uv;
+        out.uv = gv.uv;
         return out;
     }
 
