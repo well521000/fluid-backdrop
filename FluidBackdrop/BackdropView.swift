@@ -22,7 +22,9 @@ struct BackdropView: UIViewRepresentable {
         let view = MTKView()
         view.device = context.coordinator.renderer.device
         view.delegate = context.coordinator.renderer
-        view.colorPixelFormat = .bgra8Unorm
+        view.colorPixelFormat = .rgba16Float
+        view.colorspace = CGColorSpace(name: CGColorSpace.extendedSRGB)
+        view.framebufferOnly = true
         view.clearColor = MTLClearColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1)
         view.preferredFramesPerSecond = 60
         view.isPaused = false
@@ -52,11 +54,13 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     private let blurPipeline: MTLRenderPipelineState
     private let meshPipeline: MTLRenderPipelineState
     private let samplerState: MTLSamplerState
+    private let blurSamplerState: MTLSamplerState
     private let fallbackTexture: MTLTexture
 
     private var currentTexture: MTLTexture
     private var previousTexture: MTLTexture
     private var crossfadeStart: CFTimeInterval = 0
+    private var hasSetImage = false
     private let crossfadeDuration: Double = 0.8
     private let startTime = CACurrentMediaTime()
 
@@ -70,7 +74,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     private var gridBuffers: [MTLBuffer] = []
     private var gridIndexBuffer: MTLBuffer?
     private var gridAspect: Double = 0
-    private var gridVariant = Int.random(in: 1...5)
+    private var gridVariant = 0
     private var previousMorphDelta: Double = 0
 
     private struct CompositeUniforms {
@@ -148,7 +152,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                                     format: .rgba16Float)
         meshPipeline = makePipeline(vertex: "meshVertex",
                                     fragment: "meshFragment",
-                                    format: .bgra8Unorm)
+                                    format: .rgba16Float)
 
         let samplerDescriptor = MTLSamplerDescriptor()
         samplerDescriptor.minFilter = .linear
@@ -157,6 +161,9 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         samplerDescriptor.sAddressMode = .clampToEdge
         samplerDescriptor.tAddressMode = .clampToEdge
         samplerState = device.makeSamplerState(descriptor: samplerDescriptor)!
+        samplerDescriptor.sAddressMode = .clampToZero
+        samplerDescriptor.tAddressMode = .clampToZero
+        blurSamplerState = device.makeSamplerState(descriptor: samplerDescriptor)!
 
         fallbackTexture = Self.makeFallbackTexture(device: device)
         currentTexture = fallbackTexture
@@ -170,7 +177,10 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
     func setImage(_ image: UIImage?) {
         previousTexture = currentTexture
-        crossfadeStart = CACurrentMediaTime()
+        // First image appears immediately, later ones crossfade.
+        crossfadeStart = hasSetImage ? CACurrentMediaTime()
+                                     : CACurrentMediaTime() - crossfadeDuration
+        hasSetImage = true
         if let image, let texture = makeArtworkTexture(from: image) {
             currentTexture = texture
         } else {
@@ -198,19 +208,19 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     /// before any image is chosen (and when image loading fails) so the
     /// backdrop never renders pure black.
     private static func makeFallbackTexture(device: MTLDevice) -> MTLTexture {
-        let size = 256
+        let size = 64
         var pixels = [UInt8](repeating: 255, count: size * size * 4)
         for y in 0..<size {
             for x in 0..<size {
                 let u = Double(x) / Double(size - 1)
                 let v = Double(y) / Double(size - 1)
-                var r = 0.13, g = 0.14, b = 0.17
-                let d1 = (u - 0.34) * (u - 0.34) + (v - 0.38) * (v - 0.38)
-                let s1 = exp(-d1 / 0.055)
-                r += 0.30 * s1; g += 0.36 * s1; b += 0.44 * s1
-                let d2 = (u - 0.69) * (u - 0.69) + (v - 0.64) * (v - 0.64)
-                let s2 = exp(-d2 / 0.042)
-                r += 0.42 * s2; g += 0.32 * s2; b += 0.22 * s2
+                var r = 0.08, g = 0.10, b = 0.14
+                let d1 = (u - 0.28) * (u - 0.28) + (v - 0.34) * (v - 0.34)
+                let s1 = exp(-d1 / (2 * 0.24 * 0.24))
+                r += 0.07 * s1; g += 0.08 * s1; b += 0.13 * s1
+                let d2 = (u - 0.74) * (u - 0.74) + (v - 0.68) * (v - 0.68)
+                let s2 = exp(-d2 / (2 * 0.28 * 0.28))
+                r += 0.05 * s2; g += 0.09 * s2; b += 0.12 * s2
                 let i = (y * size + x) * 4
                 pixels[i]     = UInt8(min(1, r) * 255)
                 pixels[i + 1] = UInt8(min(1, g) * 255)
@@ -231,12 +241,16 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         return texture
     }
 
-    /// Draws the image aspect-fill into an RGBA8 buffer over a dark base,
-    /// so transparent artwork never produces dirty edges.
+    /// Draws the image stretched into an sRGB RGBA8 buffer over a dark
+    /// base. sRGB matters: on wide-gamut phones DeviceRGB is Display P3,
+    /// which would shift every cover's colours before the shader (which
+    /// works in sRGB perceptual space) ever sees them. Orientation is
+    /// honoured by drawing the UIImage rather than its raw CGImage.
     private func rasterize(_ image: UIImage, width: Int, height: Int) -> [UInt8]? {
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+            | CGBitmapInfo.byteOrder32Big.rawValue
         guard let context = pixels.withUnsafeMutableBytes({ buffer in
             CGContext(data: buffer.baseAddress, width: width, height: height,
                       bitsPerComponent: 8, bytesPerRow: width * 4,
@@ -245,31 +259,37 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
         context.setFillColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-
-        guard let cgImage = image.cgImage else { return pixels }
-        let imageAspect = CGFloat(cgImage.width) / CGFloat(cgImage.height)
-        let targetAspect = CGFloat(width) / CGFloat(height)
-        var drawRect = CGRect(x: 0, y: 0, width: width, height: height)
-        if imageAspect > targetAspect {
-            let w = CGFloat(height) * imageAspect
-            drawRect = CGRect(x: (CGFloat(width) - w) / 2, y: 0, width: w, height: CGFloat(height))
-        } else {
-            let h = CGFloat(width) / imageAspect
-            drawRect = CGRect(x: 0, y: (CGFloat(height) - h) / 2, width: CGFloat(width), height: h)
-        }
         context.interpolationQuality = .high
-        context.draw(cgImage, in: drawRect)
+        // Normalise orientation and colour space first, then stretch
+        // the resulting CGImage into the sRGB buffer.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        format.preferredRange = .standard
+        let normalized = UIGraphicsImageRenderer(
+            size: CGSize(width: width, height: height), format: format
+        ).image { _ in
+            image.draw(in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        if let cgImage = normalized.cgImage {
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
         return pixels
     }
 
     // MARK: Intermediate textures
 
     private func ensureIntermediates(drawableSize: CGSize) {
-        let longEdge = max(drawableSize.width, drawableSize.height)
-        guard longEdge > 0 else { return }
-        let scale = min(0.25, 256.0 / longEdge)
-        let size = CGSize(width: max(2, (drawableSize.width * scale).rounded()),
-                          height: max(2, (drawableSize.height * scale).rounded()))
+        guard drawableSize.width > 0, drawableSize.height > 0 else { return }
+        var w = max(64, Int(drawableSize.width) / 4)
+        var h = max(64, Int(drawableSize.height) / 4)
+        let longEdge = max(w, h)
+        if longEdge > 256 {
+            let scale = 256.0 / Double(longEdge)
+            w = max(64, Int((Double(w) * scale).rounded()))
+            h = max(64, Int((Double(h) * scale).rounded()))
+        }
+        let size = CGSize(width: w, height: h)
         guard size != intermediateSize else { return }
         intermediateSize = size
 
@@ -292,7 +312,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         descriptor.colorAttachments[0].loadAction = .clear
         descriptor.colorAttachments[0].storeAction = .store
         descriptor.colorAttachments[0].clearColor =
-            MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            MTLClearColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1)
         return descriptor
     }
 
@@ -562,7 +582,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                                         texelX: texelX, texelY: texelY, sigma: sigma)
             encoder.setRenderPipelineState(blurPipeline)
             encoder.setFragmentTexture(source, index: 0)
-            encoder.setFragmentSamplerState(samplerState, index: 0)
+            encoder.setFragmentSamplerState(blurSamplerState, index: 0)
             encoder.setFragmentBytes(&uniforms,
                                      length: MemoryLayout<BlurUniforms>.stride,
                                      index: 0)
@@ -795,8 +815,6 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
             color *= capped / lum;
         }
 
-        // Brightness 1.0, then dither to hide 8-bit banding.
-        color += (hash21(in.position.xy) - 0.5) / 255.0;
         return float4(clamp(color, 0.0, 1.0), 1.0);
     }
     """
