@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths-ignore:
       - "screenshots/**"
+      - "launch.log"
+      - "crashlogs/**"
   workflow_dispatch:
 
 permissions:
@@ -89,20 +91,28 @@ jobs:
           done
           sleep 3
           xcrun simctl install "$DEVICE" "$APP"
-          xcrun simctl launch "$DEVICE" com.wl.fluidbackdrop
-          sleep 5
+          (xcrun simctl launch --console-pty "$DEVICE" com.wl.fluidbackdrop > launch.log 2>&1 &)
+          sleep 8
+          echo "--- launch.log ---"
+          cat launch.log || true
+          echo "--- running check ---"
+          xcrun simctl spawn "$DEVICE" launchctl list | grep -i fluid || echo "APP NOT RUNNING"
           mkdir -p screenshots
           xcrun simctl io "$DEVICE" screenshot screenshots/latest.png
           sleep 4
           xcrun simctl io "$DEVICE" screenshot screenshots/latest-2.png
           ls -la screenshots
+          mkdir -p crashlogs
+          cp ~/Library/Logs/DiagnosticReports/FluidBackdrop* crashlogs/ 2>/dev/null || true
+          ls -la crashlogs || true
+          head -c 4000 crashlogs/* 2>/dev/null || true
 
       - name: Commit screenshots back to repo
         if: hashFiles('screenshots/*.png') != ''
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add screenshots
+          git add screenshots launch.log crashlogs 2>/dev/null || git add screenshots
           if git diff --cached --quiet; then
             echo "Screenshots unchanged"
           else
@@ -136,6 +146,8 @@ jobs:
           path: |
             FluidBackdrop-unsigned.ipa
             screenshots/
+            launch.log
+            crashlogs/
           if-no-files-found: warn
 
       - name: Upload logs on failure
