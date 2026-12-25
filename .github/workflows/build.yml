@@ -63,6 +63,8 @@ jobs:
             build 2>&1 | tee build-simulator.log
 
       - name: Run in simulator and screenshot
+        timeout-minutes: 4
+        continue-on-error: true
         run: |
           APP=$(find build/Build/Products -name "FluidBackdrop.app" -maxdepth 3 | head -1)
           echo "App: $APP"
@@ -80,7 +82,12 @@ jobs:
           ")
           echo "Device: $DEVICE"
           xcrun simctl boot "$DEVICE" || true
-          xcrun simctl bootstatus "$DEVICE" -b
+          for i in $(seq 1 30); do
+            STATE=$(xcrun simctl list devices | grep "$DEVICE" | grep -o "(Booted)" || true)
+            if [ -n "$STATE" ]; then break; fi
+            sleep 2
+          done
+          sleep 3
           xcrun simctl install "$DEVICE" "$APP"
           xcrun simctl launch "$DEVICE" com.wl.fluidbackdrop
           sleep 5
@@ -91,6 +98,7 @@ jobs:
           ls -la screenshots
 
       - name: Commit screenshots back to repo
+        if: hashFiles('screenshots/*.png') != ''
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

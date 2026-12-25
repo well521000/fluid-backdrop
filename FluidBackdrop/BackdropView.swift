@@ -408,6 +408,20 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         float3 procedural = renderProcedural(p, u.time, float3(u.avgR, u.avgG, u.avgB));
         color = mix(color, procedural, u.proceduralMix);
 
+        // Silk fold lighting: ridges of the warp field catch light,
+        // valleys fall into shade, which is what makes the folds read.
+        float e = 0.035;
+        float hx = fbm((p + float2(e, 0.0)) * 1.7 + float2(u.time * 0.045, 0.0))
+                 - fbm((p - float2(e, 0.0)) * 1.7 + float2(u.time * 0.045, 0.0));
+        float hy = fbm((p + float2(0.0, e)) * 1.7 + float2(5.2, 1.3) - float2(0.0, u.time * 0.038))
+                 - fbm((p - float2(0.0, e)) * 1.7 + float2(5.2, 1.3) - float2(0.0, u.time * 0.038));
+        float3 foldNormal = normalize(float3(-hx * 6.0, -hy * 6.0, 1.0));
+        float3 lightDir = normalize(float3(-0.45, 0.65, 0.75));
+        float diffuse = max(dot(foldNormal, lightDir), 0.0);
+        float spec = pow(max(dot(reflect(-lightDir, foldNormal), float3(0.0, 0.0, 1.0)), 0.0), 24.0);
+        color *= 0.72 + 0.55 * diffuse;
+        color += spec * 0.10;
+
         // Colour grade: saturation, dim, shadow lift, soft highlight cap.
         float lum = dot(color, float3(0.2126, 0.7152, 0.0722));
         color = mix(float3(lum), color, u.saturation);
