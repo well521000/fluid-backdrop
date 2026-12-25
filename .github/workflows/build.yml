@@ -112,7 +112,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add screenshots launch.log crashlogs 2>/dev/null || git add screenshots
+          git add screenshots
+          git add launch.log || true
+          git add crashlogs || true
           if git diff --cached --quiet; then
             echo "Screenshots unchanged"
           else
