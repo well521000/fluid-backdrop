@@ -1,0 +1,89 @@
+workflows:
+  ios-build:
+    name: iOS Build
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+    environment:
+      xcode: latest
+      cache_paths:
+        - $CM_BUILD_DIR/build
+        - $CM_BUILD_DIR/build-device
+    scripts:
+      - name: Show Xcode version
+        script: xcodebuild -version
+      - name: Install XcodeGen and generate project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build for iOS Simulator
+        script: |
+          set -o pipefail
+          xcodebuild \
+            -project FluidBackdrop.xcodeproj \
+            -scheme FluidBackdrop \
+            -configuration Debug \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee build-simulator.log
+      - name: Run in simulator and screenshot
+        script: |
+          APP=$(find build/Build/Products -name "FluidBackdrop.app" -maxdepth 3 | head -1)
+          echo "App: $APP"
+          DEVICE=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in data['devices'].items():
+              if 'iOS' not in runtime:
+                  continue
+              for d in devices:
+                  if d.get('isAvailable') and 'iPhone' in d['name']:
+                      print(d['udid'])
+                      sys.exit(0)
+          sys.exit(1)
+          ")
+          echo "Device: $DEVICE"
+          xcrun simctl boot "$DEVICE" || true
+          for i in $(seq 1 30); do
+            STATE=$(xcrun simctl list devices | grep "$DEVICE" | grep -o "(Booted)" || true)
+            if [ -n "$STATE" ]; then break; fi
+            sleep 2
+          done
+          sleep 3
+          xcrun simctl install "$DEVICE" "$APP"
+          xcrun simctl launch "$DEVICE" com.wl.fluidbackdrop
+          sleep 5
+          mkdir -p screenshots
+          xcrun simctl io "$DEVICE" screenshot screenshots/latest.png
+          sleep 4
+          xcrun simctl io "$DEVICE" screenshot screenshots/latest-2.png
+          ls -la screenshots
+        ignore_failure: true
+      - name: Build unsigned IPA for device
+        script: |
+          set -o pipefail
+          xcodebuild \
+            -project FluidBackdrop.xcodeproj \
+            -scheme FluidBackdrop \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build-device \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build-device.log
+          APP=$(find build-device/Build/Products -name "FluidBackdrop.app" -maxdepth 3 | head -1)
+          echo "App: $APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r FluidBackdrop-unsigned.ipa Payload
+          ls -la FluidBackdrop-unsigned.ipa
+    artifacts:
+      - FluidBackdrop-unsigned.ipa
+      - screenshots/*.png
+      - "*.log"
