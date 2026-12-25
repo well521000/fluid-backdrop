@@ -374,7 +374,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                     let focus = 0.16 + 0.77 * exp(-pow(t / 0.80, 2))
 
                     // Pinch toward the ridge, compress along it, shear.
-                    s = s - focus * d * exp(-pow(d / 0.29, 2))
+                    s = s - focus * d * exp(-pow(d / 0.18, 2))
                     t = t - 0.20 * t * focus * exp(-pow(d / 0.45, 2))
                     s = s + variant.shearSign * 0.15 * tanh(s / 0.30)
 
@@ -515,7 +515,9 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
         // Pass 2: separable Gaussian blur, texA -> texB -> texA.
         let longEdge = Double(max(intermediateSize.width, intermediateSize.height))
-        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.75)
+        // Tuned down from the reference 0.75: at 0.75 the fold ridge's
+        // compressed colour boundary was blurred away entirely.
+        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.38)
         let texelX = Float(1.0 / intermediateSize.width)
         let texelY = Float(1.0 / intermediateSize.height)
 
