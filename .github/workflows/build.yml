@@ -110,6 +110,15 @@ jobs:
           xcrun simctl io "$DEVICE" screenshot screenshots/latest.png
           sleep 4
           xcrun simctl io "$DEVICE" screenshot screenshots/latest-2.png
+          for kind in colorful black white; do
+            xcrun simctl terminate "$DEVICE" com.wl.fluidbackdrop || true
+            sleep 1
+            xcrun simctl launch "$DEVICE" com.wl.fluidbackdrop --test-$kind
+            sleep 6
+            xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind.png
+            sleep 4
+            xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind-2.png
+          done
           ls -la screenshots
           mkdir -p crashlogs
           cp ~/Library/Logs/DiagnosticReports/FluidBackdrop* crashlogs/ 2>/dev/null || true
