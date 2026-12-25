@@ -365,9 +365,11 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                     var t = px * sinF + py * cosF
 
                     // Ridge curve and signed distance to it.
-                    let curve = variant.curveOffset
-                        + 0.34 * cos(2.0 * t + variant.phase)
-                        + variant.curveSign * 0.13 * sin(1.25 * t + variant.phase2)
+                    // Amplitude kept small enough that the ridge stays
+                    // on-screen (s in -0.5...0.5) instead of hugging an edge.
+                    let curve = variant.curveOffset * 0.5
+                        + 0.20 * cos(2.0 * t + variant.phase)
+                        + variant.curveSign * 0.08 * sin(1.25 * t + variant.phase2)
                     let d = s - curve
                     let focus = 0.16 + 0.77 * exp(-pow(t / 0.80, 2))
 
@@ -460,7 +462,10 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         let time = now - startTime
 
         // Breathing morph, ~22 s period; switch fold variant at each valley.
-        let morph = 0.5 * (sin(0.285 * time + 0.8) + 1)
+        // `--fold-max` (CI screenshots) pins the fold fully formed.
+        let morph = ProcessInfo.processInfo.arguments.contains("--fold-max")
+            ? 1.0
+            : 0.5 * (sin(0.285 * time + 0.8) + 1)
         let morphDelta = cos(0.285 * time + 0.8)
         if previousMorphDelta < 0, morphDelta >= 0, morph < 0.05 {
             gridVariant = (gridVariant + 1) % gridBuffers.count
