@@ -351,9 +351,14 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                     let a = SIMD2<Float>(Float(-0.02 + 1.04 * u),
                                          Float(-0.02 + 1.04 * v))
 
-                    // Centre-origin, long-axis-normalised coordinates.
-                    let px = (u - 0.5) * aspect / maxAxis
-                    let py = (v - 0.5) / maxAxis
+                    // Centre-origin coordinates, each axis normalised to
+                    // -0.5...0.5 so the ridge curve (amplitude ~0.34)
+                    // actually crosses a portrait screen instead of
+                    // sitting off-screen in long-axis space.
+                    _ = aspect
+                    _ = maxAxis
+                    let px = u - 0.5
+                    let py = v - 0.5
 
                     // Rotate into the ridge frame: s across, t along.
                     var s = px * cosF - py * sinF
@@ -392,9 +397,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                     let fx = px + (qx - px) * envelope
                     let fy = py + (qy - py) * envelope
 
-                    let b = SIMD2<Float>(
-                        Float(fx * maxAxis / aspect + 0.5),
-                        Float(fy * maxAxis + 0.5))
+                    let b = SIMD2<Float>(Float(fx + 0.5), Float(fy + 0.5))
                     vertices.append(GridVertex(a: a, b: b,
                                                uv: SIMD2<Float>(Float(u), Float(v))))
                 }

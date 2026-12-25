@@ -114,10 +114,12 @@ jobs:
             xcrun simctl terminate "$DEVICE" com.wl.fluidbackdrop || true
             sleep 1
             xcrun simctl launch "$DEVICE" com.wl.fluidbackdrop --test-$kind
-            sleep 6
+            sleep 3
             xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind.png
-            sleep 4
+            sleep 11
             xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind-2.png
+            sleep 11
+            xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind-3.png
           done
           ls -la screenshots
           mkdir -p crashlogs
