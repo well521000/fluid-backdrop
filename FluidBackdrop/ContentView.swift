@@ -333,10 +333,64 @@ struct ContentView: View {
                          audioLevels: player.levels,
                          settings: settings)
                 .ignoresSafeArea()
-            LyricsPage(lines: lyricLines,
-                       songName: player.currentSong?.name,
-                       player: player)
+            VStack(spacing: 0) {
+                LyricsPage(lines: lyricLines,
+                           songName: player.currentSong?.name,
+                           player: player)
+                transportBar
+                    .padding(.bottom, 64)
+            }
         }
+    }
+
+    private var transportBar: some View {
+        HStack(spacing: 16) {
+            transportButton("backward.fill") { Task { await playAdjacent(-1) } }
+            Button {
+                if player.currentSong != nil { player.toggle() }
+                else { isPlaying.toggle() }
+            } label: {
+                ZStack {
+                    Image(systemName: "play.fill")
+                        .scaleEffect(player.isPlaying ? 0.05 : 1)
+                        .opacity(player.isPlaying ? 0 : 0.96)
+                    Image(systemName: "pause.fill")
+                        .scaleEffect(player.isPlaying ? 1 : 0.05)
+                        .opacity(player.isPlaying ? 0.96 : 0)
+                }
+                .font(.system(size: 22))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TransportPressStyle())
+            .animation(.spring(duration: 0.45, bounce: 0.40).delay(0.04),
+                       value: player.isPlaying)
+            transportButton("forward.fill") { Task { await playAdjacent(1) } }
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 18)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    private func transportButton(_ icon: String,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 20))
+                .foregroundStyle(.white.opacity(0.96))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TransportPressStyle())
+    }
+
+    private func playAdjacent(_ delta: Int) async {
+        guard let current = player.currentSong,
+              let idx = results.firstIndex(where: { $0.id == current.id })
+        else { return }
+        let next = (idx + delta + results.count) % results.count
+        await play(results[next])
     }
 
     private var settingsPage: some View {
@@ -467,5 +521,19 @@ extension View {
                 .overlay(RoundedRectangle(cornerRadius: 24)
                     .strokeBorder(.white.opacity(0.2), lineWidth: 1))
         }
+    }
+}
+
+
+/// Press feedback: shrink to 0.84 with a bouncy release.
+struct TransportPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.84 : 1)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(configuration.isPressed
+                ? .spring(duration: 0.19, bounce: 0.12)
+                : .spring(duration: 0.60, bounce: 0.40),
+                       value: configuration.isPressed)
     }
 }

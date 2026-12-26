@@ -148,7 +148,7 @@ struct LyricsPage: View {
     @State private var browseTask: Task<Void, Never>?
 
     private var currentIndex: Int {
-        let t = player.currentTime - 0.100  // built-in calibration
+        let t = player.currentTime + 0.6  // display lead-in
         var idx = 0
         for (i, line) in lines.enumerated() where line.start <= t { idx = i }
         return lines.isEmpty ? -1 : idx
@@ -219,13 +219,13 @@ struct LyricsPage: View {
                 }
             } else {
                 Text(line.text)
-                    .font(.system(size: fontSize, weight: .heavy))
-                    .foregroundStyle(.white.opacity(0.36))
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.223))
             }
             if let translation = line.translation, !translation.isEmpty {
                 Text(translation)
                     .font(.system(size: max(8, fontSize * 0.55)))
-                    .foregroundStyle(.white.opacity(isCurrent ? 0.85 : 0.37))
+                    .foregroundStyle(.white.opacity(isCurrent ? 0.352 : 0.229))
             }
         }
         .lineSpacing(fontSize * 0.42)
@@ -233,11 +233,10 @@ struct LyricsPage: View {
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .opacity(0.8 * (isCurrent ? 1.0 : (browsing ? 0.85 : 0.8)))
-        .blur(radius: blur)
+        .blur(radius: blur * 0.566)
         .scaleEffect(isCurrent || !player.isPlaying ? 1.0 : 0.98,
                      anchor: .leading)
-        .offset(y: rowOffset(distance: distance))
-        .animation(.spring(response: 0.55, dampingFraction: 0.85)
+        .animation(.spring(response: 0.628, dampingFraction: 0.792)
             .delay(staggerDelay(distance: distance)),
                    value: currentIndex)
         .animation(.easeInOut(duration: 0.42), value: isCurrent)
@@ -245,51 +244,64 @@ struct LyricsPage: View {
 
     /// Multi-line stagger: rows farther from focus lag and travel more.
     private func staggerDelay(distance: Int) -> Double {
+        if distance < 0 {
+            // Above focus: capped at 0.02s.
+            return min(0.01 * Double(abs(distance)), 0.02)
+        }
+        if distance == 0 { return 0.07 }
         var delay = 0.07
         var step = 0.05
-        for _ in 0..<abs(distance) { delay += step; step /= 1.05 }
+        for _ in 0..<distance { delay += step; step /= 1.05 }
         return delay
-    }
-
-    private func rowOffset(distance: Int) -> CGFloat {
-        // Displacement grows with distance, capped; sign follows side.
-        let magnitude = min(CGFloat(abs(distance)) * 6, 24)
-        return distance == 0 ? 0 : (distance > 0 ? magnitude : -magnitude) * 0.35
     }
 
     /// Word-by-word karaoke sweep with feathered edge.
     private func wordSweep(line: LyricLine, fontSize: CGFloat) -> some View {
         let t = player.currentTime - 0.100
-        // Cursor position as fraction of line width, interpolated
-        // through word timings weighted by character count.
-        let totalChars = max(line.words.reduce(0) { $0 + $1.text.count }, 1)
-        var doneChars = 0.0
-        for word in line.words {
-            let p = min(max((t - word.start) / word.duration, 0), 1)
-            doneChars += Double(word.text.count) * p
+        let feather = 1.42 * fontSize
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
+        // Measured word widths and cursor polyline (time, x).
+        var widths: [CGFloat] = []
+        var cursorX: CGFloat = -feather / 2
+        var nodes: [(Double, CGFloat)] = [(line.words.first?.start ?? line.start, cursorX)]
+        for (i, word) in line.words.enumerated() {
+            var w = (word.text as NSString)
+                .size(withAttributes: [.font: font]).width
+            if i == 0 || i == line.words.count - 1 { w += feather / 2 }
+            widths.append(w)
+            nodes.append((word.start, cursorX))
+            cursorX += w
+            nodes.append((word.start + word.duration, cursorX))
         }
-        let fraction = doneChars / Double(totalChars)
-        // Feather width 1.42em relative to typical line width.
-        let feather = 0.18
-        return ZStack(alignment: .leading) {
-            Text(line.text)
-                .foregroundStyle(.white.opacity(0.343))
-            Text(line.text)
-                .foregroundStyle(.white)
-                .mask(
-                    GeometryReader { geo in
-                        LinearGradient(
-                            stops: [
-                                .init(color: .black,
-                                      location: max(fraction - feather / 2, 0)),
-                                .init(color: .clear,
-                                      location: min(fraction + feather / 2, 1)),
-                            ],
-                            startPoint: .leading, endPoint: .trailing)
-                        .frame(width: geo.size.width)
-                    }
-                )
+        // Linear interpolation along the polyline.
+        var cursor = nodes.last?.1 ?? 0
+        if t <= (nodes.first?.0 ?? 0) {
+            cursor = nodes.first?.1 ?? 0
+        } else {
+            for i in 1..<nodes.count where t <= nodes[i].0 {
+                let (t0, x0) = nodes[i - 1]
+                let (t1, x1) = nodes[i]
+                let f = t1 > t0 ? (t - t0) / (t1 - t0) : 1
+                cursor = x0 + (x1 - x0) * CGFloat(f)
+                break
+            }
         }
-        .font(.system(size: fontSize, weight: .heavy))
+        func smoothstep(_ x: CGFloat) -> CGFloat {
+            let u = min(max(x, 0), 1)
+            return u * u * (3 - 2 * u)
+        }
+        var x: CGFloat = -feather / 2
+        var parts: [Text] = []
+        for (i, word) in line.words.enumerated() {
+            let center = x + widths[i] / 2
+            let w = 1 - smoothstep((center - (cursor - feather / 2)) / feather)
+            let alpha = 0.343 + (1.0 - 0.343) * Double(w)
+            // Ordinary-word rise: 0.05em ease-out with progress.
+            parts.append(Text(word.text)
+                .foregroundColor(.white.opacity(alpha)))
+            x += widths[i]
+        }
+        return parts.reduce(Text(verbatim: "")) { $0 + $1 }
+            .font(.system(size: fontSize, weight: .semibold))
     }
 }
