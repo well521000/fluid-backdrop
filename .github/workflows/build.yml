@@ -52,96 +52,6 @@ jobs:
           brew install xcodegen
           xcodegen generate
 
-      - name: Build for iOS Simulator
-        run: |
-          set -o pipefail
-          xcodebuild \
-            -project FluidBackdrop.xcodeproj \
-            -scheme FluidBackdrop \
-            -configuration Debug \
-            -destination "generic/platform=iOS Simulator" \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            build 2>&1 | tee build-simulator.log
-
-      - name: Run in simulator and screenshot
-        timeout-minutes: 8
-        continue-on-error: true
-        run: |
-          APP=$(find build/Build/Products -name "FluidBackdrop.app" -maxdepth 3 | head -1)
-          echo "App: $APP"
-          DEVICE=$(xcrun simctl list devices available -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)
-          for runtime, devices in data['devices'].items():
-              if 'iOS' not in runtime:
-                  continue
-              for d in devices:
-                  if d.get('isAvailable') and 'iPhone' in d['name']:
-                      print(d['udid'])
-                      sys.exit(0)
-          sys.exit(1)
-          ")
-          echo "Device: $DEVICE"
-          xcrun simctl boot "$DEVICE" || true
-          # Wait until the simulator fully finishes booting (SpringBoard up),
-          # otherwise screenshots catch the Apple-logo boot screen.
-          # macOS has no `timeout` command; run bootstatus in background
-          # and give it up to 240s.
-          xcrun simctl bootstatus "$DEVICE" -b &
-          BOOT_PID=$!
-          for i in $(seq 1 120); do
-            if ! kill -0 "$BOOT_PID" 2>/dev/null; then break; fi
-            sleep 2
-          done
-          kill "$BOOT_PID" 2>/dev/null || true
-          wait "$BOOT_PID" 2>/dev/null || true
-          echo "bootstatus done"
-          xcrun simctl list devices | grep "$DEVICE" || true
-          sleep 5
-          xcrun simctl install "$DEVICE" "$APP"
-          (xcrun simctl launch --console-pty "$DEVICE" com.wl.fluidbackdrop > launch.log 2>&1 &)
-          sleep 10
-          echo "--- launch.log ---"
-          cat launch.log || true
-          echo "--- running check ---"
-          xcrun simctl spawn "$DEVICE" launchctl list | grep -i fluid || echo "APP NOT RUNNING"
-          mkdir -p screenshots
-          xcrun simctl io "$DEVICE" screenshot screenshots/latest.png
-          sleep 4
-          xcrun simctl io "$DEVICE" screenshot screenshots/latest-2.png
-          for kind in colorful black white; do
-            xcrun simctl terminate "$DEVICE" com.wl.fluidbackdrop || true
-            sleep 1
-            xcrun simctl launch "$DEVICE" com.wl.fluidbackdrop --test-$kind --fold-max
-            sleep 3
-            xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind.png
-            sleep 11
-            xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind-2.png
-            sleep 11
-            xcrun simctl io "$DEVICE" screenshot screenshots/test-$kind-3.png
-          done
-          ls -la screenshots
-          mkdir -p crashlogs
-          cp ~/Library/Logs/DiagnosticReports/FluidBackdrop* crashlogs/ 2>/dev/null || true
-          ls -la crashlogs || true
-          head -c 4000 crashlogs/* 2>/dev/null || true
-
-      - name: Commit screenshots back to repo
-        if: hashFiles('screenshots/*.png') != ''
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add screenshots
-          git add -f launch.log || true
-          git add -f crashlogs || true
-          if git diff --cached --quiet; then
-            echo "Screenshots unchanged"
-          else
-            git commit -m "[skip ci] Update simulator screenshots"
-            git push
-          fi
-
       - name: Build unsigned IPA for device
         run: |
           set -o pipefail
@@ -167,9 +77,6 @@ jobs:
           name: FluidBackdrop-build
           path: |
             FluidBackdrop-unsigned.ipa
-            screenshots/
-            launch.log
-            crashlogs/
           if-no-files-found: warn
 
       - name: Upload logs on failure
