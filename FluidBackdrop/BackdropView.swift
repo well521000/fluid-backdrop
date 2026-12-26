@@ -27,8 +27,8 @@ struct BackdropAudioLevels: Equatable {
 struct BackdropSettings: Equatable, Codable {
     var flowSpeed: Double = 1.0          // 流动速度倍率
     var alwaysFold: Bool = true          // 每次融合必须出现明显褶皱
-    var foldIntensity: Double = 1.35      // 褶皱强度
-    var blurScale: Double = 0.35         // 模糊程度
+    var foldIntensity: Double = 1.0      // 褶皱强度
+    var blurScale: Double = 0.45         // 模糊程度
     var saturation: Double = 1.80        // 饱和度
     var dimAmount: Double = 0.30         // 压暗
     var shadowLift: Double = 0.08        // 暗部抬升
@@ -460,7 +460,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         let strength = variant == 4 ? 0.18 + 0.75 * focus
                                     : 0.16 + 0.77 * focus
         // Pinch across the ridge; compress along it (parallel, raw d).
-        let s1 = s - strength * d * exp(-pow(d / 0.22, 2))
+        let s1 = s - strength * d * exp(-pow(d / 0.29, 2))
         var t1: Double
         if variant == 4 {
             t1 = t - 0.16 * sin(2.1 * t) * focus * exp(-pow(d / 0.45, 2))
@@ -536,7 +536,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                     let (qx, qy) = Self.foldPoint(variant: variant, x: bx, y: by)
                     let gx = 2 * u - 1
                     let gy = 2 * v - 1
-                    let envelope = sqrt(max((1 - gx * gx) * (1 - gy * gy), 0))
+                    let envelope = (1 - gx * gx) * (1 - gy * gy)
                     let fx = bx + (qx - bx) * envelope
                     let fy = by + (qy - by) * envelope
                     vertices.append(GridVertex(
@@ -652,11 +652,11 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         // `--fold-max` (CI screenshots) pins the fold fully formed.
         let morphRaw = 0.5 * (sin(0.285 * time + 0.8) + 1)
         // Morph floor: the fold never fully flattens out.
-        let morphFloor = settings.alwaysFold ? 0.55 : 0.0
+        let morphFloor = settings.alwaysFold ? 0.35 : 0.0
         let morphBase = morphFloor + (1 - morphFloor) * morphRaw
         let morph = ProcessInfo.processInfo.arguments.contains("--fold-max")
             ? 1.0
-            : min(morphBase * settings.foldIntensity, 1.35)
+            : min(morphBase * settings.foldIntensity, 1.2)
         let morphDelta = cos(0.285 * time + 0.8)
         if previousMorphDelta < 0, morphDelta >= 0, morphRaw < 0.05 {
             var next = gridVariant

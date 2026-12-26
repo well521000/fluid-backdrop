@@ -60,7 +60,7 @@ struct ContentView: View {
     @State private var settings = ContentView.loadSettings()
 
     static func loadSettings() -> BackdropSettings {
-        guard let data = UserDefaults.standard.data(forKey: "backdropSettingsV2"),
+        guard let data = UserDefaults.standard.data(forKey: "backdropSettings"),
               let decoded = try? JSONDecoder().decode(BackdropSettings.self, from: data)
         else { return BackdropSettings() }
         return decoded
@@ -68,7 +68,7 @@ struct ContentView: View {
 
     private func saveSettings() {
         if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: "backdropSettingsV2")
+            UserDefaults.standard.set(data, forKey: "backdropSettings")
         }
     }
 
