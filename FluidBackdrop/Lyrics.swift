@@ -303,10 +303,11 @@ struct LyricsPage: View {
                 : (geo.size.width < 900 ? 36 : 44)
             let focus = focusIndex
             let heights = lines.map { groupHeight($0, fontSize: fontSize) }
-            var prefix: [CGFloat] = []
-            var acc: CGFloat = 0
-            for h in heights { prefix.append(acc); acc += h }
-            let focusPrefix = focus >= 0 ? prefix[focus] : 0
+            let prefix: [CGFloat] = heights.reduce(into: []) { acc, h in
+                acc.append((acc.last ?? 0) + (acc.isEmpty ? 0 : heights[acc.count - 1]))
+            }
+            let focusPrefix = focus >= 0 && prefix.indices.contains(focus)
+                ? prefix[focus] : 0
             let origin = geo.size.height * 0.32 - 64 - focusPrefix - browseOffset
             let targets = prefix.map { origin + $0 }
             let scales: [CGFloat] = lines.indices.map {
