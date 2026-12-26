@@ -6,6 +6,7 @@ struct ContentView: View {
     @State private var pickerItem: PhotosPickerItem?
     @State private var selectedImage: UIImage? = ContentView.testImageFromLaunchArguments()
     @State private var showPicker = false
+    @State private var isPlaying = true
 
     /// Debug hook for CI screenshots: `--test-colorful`, `--test-black`,
     /// `--test-white` preload a generated artwork so the render pipeline
@@ -49,11 +50,22 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            BackdropView(image: selectedImage)
+            BackdropView(image: selectedImage, isPlaying: isPlaying)
                 .ignoresSafeArea()
 
             VStack {
                 Spacer()
+                HStack(spacing: 12) {
+                Button {
+                    isPlaying.toggle()
+                } label: {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.headline)
+                        .padding(14)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 1))
+                        .foregroundStyle(.white)
+                }
                 Button {
                     showPicker = true
                 } label: {
@@ -65,6 +77,7 @@ struct ContentView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().strokeBorder(.white.opacity(0.25), lineWidth: 1))
                         .foregroundStyle(.white)
+                }
                 }
                 .padding(.bottom, 28)
             }

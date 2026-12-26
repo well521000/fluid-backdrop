@@ -13,8 +13,20 @@ import UIKit
 ///   3. Mesh — a 64x64 grid whose vertices breathe between a flat layout
 ///      and a precomputed fold deformation, sampling the blurred texture
 ///      and applying the final colour grade.
+/// Four-band audio energy (0...1 each) driving pulse/contrast/
+/// saturation. Feed from your player's FFT; zero when silent.
+struct BackdropAudioLevels: Equatable {
+    var bass: Double = 0
+    var lowMid: Double = 0
+    var midHigh: Double = 0
+    var presence: Double = 0
+    static let zero = BackdropAudioLevels()
+}
+
 struct BackdropView: UIViewRepresentable {
     var image: UIImage?
+    var isPlaying: Bool = true
+    var audioLevels: BackdropAudioLevels = .zero
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -38,6 +50,8 @@ struct BackdropView: UIViewRepresentable {
             context.coordinator.lastImage = image
             context.coordinator.renderer.setImage(image)
         }
+        context.coordinator.renderer.setPlaying(isPlaying, view: uiView)
+        context.coordinator.renderer.setAudioLevels(audioLevels)
     }
 
     final class Coordinator {
@@ -67,6 +81,35 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     // morph 0.86 so the first image already shows a strong fold.
     private var simTime: Double = 0
     private var lastFrameTime: CFTimeInterval?
+    // Playback / power state. When paused, motion eases out, the fold
+    // relaxes open, blur grows, and rendering stops entirely once
+    // settled so an idle backdrop costs no GPU time.
+    private var isPlaying = true
+    private var motionVelocity: Double = 1
+    private var settledFrames = 0
+    private weak var metalView: MTKView?
+    // Audio envelopes (three-stage: lowpass+gate, leaky peak hold,
+    // asymmetric follow).
+    private var audioTarget = BackdropAudioLevels.zero
+    private var audioLowpass = BackdropAudioLevels.zero
+    private var audioPeak = BackdropAudioLevels.zero
+    private var audioFollow = BackdropAudioLevels.zero
+
+    func setPlaying(_ playing: Bool, view: MTKView) {
+        metalView = view
+        if playing != isPlaying {
+            isPlaying = playing
+            settledFrames = 0
+            lastFrameTime = nil
+        }
+        if playing && view.isPaused {
+            view.isPaused = false
+        }
+    }
+
+    func setAudioLevels(_ levels: BackdropAudioLevels) {
+        audioTarget = levels
+    }
 
     // Intermediate quarter-resolution textures (composite + blur ping-pong).
     private var intermediateA: MTLTexture?
@@ -85,7 +128,11 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         var time: Float
         var aspect: Float
         var crossfade: Float
-        var pad: Float = 0
+        var contrast: Float = 1
+        var saturation: Float = 1.80
+        var pad0: Float = 0
+        var pad1: Float = 0
+        var pad2: Float = 0
     }
 
     private struct LayerUniform {
@@ -511,11 +558,50 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         else { return }
 
         let now = CACurrentMediaTime()
+        var dt: Double = 0
         if let last = lastFrameTime {
-            simTime += min(max(now - last, 0), 0.1)
+            dt = min(max(now - last, 0), 0.1)
         }
         lastFrameTime = now
+        // Motion velocity eases toward playing/paused (tau 0.28/0.45).
+        let velocityTarget: Double = isPlaying ? 1 : 0
+        let tau = isPlaying ? 0.28 : 0.45
+        if dt > 0 {
+            motionVelocity += (velocityTarget - motionVelocity)
+                * (1 - exp(-dt / tau))
+        }
+        let pauseRelax = 1 - motionVelocity
+        simTime += dt * motionVelocity
         let time = simTime
+
+        // Audio envelopes.
+        func envelope(_ target: Double, _ lowpass: inout Double,
+                      _ peak: inout Double, _ follow: inout Double,
+                      peakTau: Double, gate: Double) {
+            guard dt > 0 else { return }
+            lowpass += (target - lowpass) * (1 - exp(-dt / 0.025))
+            let gated = max(0, lowpass - gate) / max(1 - gate, 0.001)
+            peak = max(gated, peak * exp(-dt / peakTau))
+            let followTau = peak > follow ? 0.008 : 0.12
+            follow += (peak - follow) * (1 - exp(-dt / followTau))
+        }
+        envelope(audioTarget.bass, &audioLowpass.bass, &audioPeak.bass,
+                 &audioFollow.bass, peakTau: 0.40, gate: 0.10)
+        envelope(audioTarget.lowMid, &audioLowpass.lowMid, &audioPeak.lowMid,
+                 &audioFollow.lowMid, peakTau: 0.9, gate: 0)
+        envelope(audioTarget.midHigh, &audioLowpass.midHigh, &audioPeak.midHigh,
+                 &audioFollow.midHigh, peakTau: 2.5, gate: 0)
+        envelope(audioTarget.presence, &audioLowpass.presence, &audioPeak.presence,
+                 &audioFollow.presence, peakTau: 0.9, gate: 0)
+        func smootherstep(_ x: Double) -> Double {
+            let t = min(max(x, 0), 1)
+            return t * t * t * (t * (t * 6 - 15) + 10)
+        }
+        let bassEnergy = smootherstep(audioFollow.bass)
+        let midHighEnergy = smootherstep(audioFollow.midHigh)
+        let pulseScale = 1 + 0.85 * 0.17 * bassEnergy
+        let bassContrast = 1 + 0.07 * bassEnergy * 0.85
+        let audioSaturation = 1.80 + 0.15 * midHighEnergy * 0.85
 
         // Breathing morph, ~22 s period; switch fold variant at each valley.
         // `--fold-max` (CI screenshots) pins the fold fully formed.
@@ -546,13 +632,14 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         let orbitX = 0.31 * cos(angle0) + 0.29 * sin(angle0)
         let orbitY = 0.31 * sin(angle0) - 0.29 * cos(angle0)
         var layers: [LayerUniform] = [
-            LayerUniform(angle: Float(angle0), scale: 1.45, offsetX: 0, offsetY: 0),
-            LayerUniform(angle: Float(angle1), scale: 0.84, offsetX: -0.14, offsetY: -0.09),
-            LayerUniform(angle: Float(angle2), scale: 0.80,
+            LayerUniform(angle: Float(angle0), scale: Float(1.45 * pulseScale), offsetX: 0, offsetY: 0),
+            LayerUniform(angle: Float(angle1), scale: Float(0.84 * pulseScale), offsetX: -0.14, offsetY: -0.09),
+            LayerUniform(angle: Float(angle2), scale: Float(0.80 * pulseScale),
                          offsetX: Float(orbitX), offsetY: Float(orbitY)),
         ]
         var compositeUniforms = CompositeUniforms(
-            time: Float(time), aspect: Float(aspect), crossfade: Float(easedFade))
+            time: Float(time), aspect: Float(aspect), crossfade: Float(easedFade),
+            contrast: Float(bassContrast), saturation: Float(audioSaturation))
 
         // Pass 1: composite three rotating layers into texA.
         if let encoder = commandBuffer.makeRenderCommandEncoder(
@@ -579,7 +666,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         let longEdge = Double(max(intermediateSize.width, intermediateSize.height))
         // Tuned down from the reference 0.75: at 0.75 the fold ridge's
         // compressed colour boundary was blurred away entirely.
-        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.45)
+        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.45 * (1 + 0.55 * pauseRelax))
         let texelX = Float(1.0 / intermediateSize.width)
         let texelY = Float(1.0 / intermediateSize.height)
 
@@ -603,7 +690,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
         // Pass 3: fold mesh sampling the blurred texture to the drawable.
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: viewPass) {
-            var meshUniforms = MeshUniforms(morph: Float(morph))
+            var meshUniforms = MeshUniforms(morph: Float(morph), pad0: Float(pauseRelax))
             encoder.setRenderPipelineState(meshPipeline)
             encoder.setVertexBuffer(gridBuffers[gridVariant], offset: 0, index: 0)
             encoder.setVertexBytes(&meshUniforms,
@@ -621,6 +708,17 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
         commandBuffer.present(drawable)
         commandBuffer.commit()
+
+        // Power saving: once paused and fully relaxed, stop the
+        // display loop. setPlaying(true) resumes it.
+        if !isPlaying && motionVelocity < 0.001 {
+            settledFrames += 1
+            if settledFrames > 30 {
+                view.isPaused = true
+            }
+        } else {
+            settledFrames = 0
+        }
     }
 
     // MARK: - Shaders
@@ -633,7 +731,11 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         float time;
         float aspect;
         float crossfade;
-        float pad;
+        float contrast;
+        float saturation;
+        float pad0;
+        float pad1;
+        float pad2;
     };
 
     struct LayerUniform {
@@ -724,10 +826,11 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         float3 previous = previousTex.sample(texSampler, in.uv).rgb;
         float3 color = mix(previous, current, u.crossfade);
 
-        // Per-layer dim, then saturation, keeping headroom in fp16.
+        // Per-layer dim, contrast, then saturation, fp16 headroom.
         color = mix(color, float3(0.0), 0.30 + 0.008 * in.layer);
+        color = 0.5 + (color - 0.5) * u.contrast;
         float lum = dot(color, float3(0.2126, 0.7152, 0.0722));
-        color = mix(float3(lum), color, 1.80);
+        color = mix(float3(lum), color, u.saturation);
         color = clamp(color, -1.0, 2.5);
         return float4(color, 1.0);
     }
@@ -777,7 +880,8 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                               const device GridVertex *vertices [[buffer(0)]],
                               constant MeshUniforms &u [[buffer(1)]]) {
         GridVertex gv = vertices[vertexID];
-        float2 pos = mix(gv.a, gv.b, u.morph);
+        float2 flatPos = 0.5 + (gv.a - 0.5) * (1.0 + 0.22 * u.pad0);
+        float2 pos = mix(flatPos, gv.b, u.morph * (1.0 - u.pad0));
         MeshOut out;
         out.position = float4(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
         out.uv = gv.uv;
