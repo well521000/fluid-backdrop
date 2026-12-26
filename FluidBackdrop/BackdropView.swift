@@ -32,6 +32,7 @@ struct BackdropSettings: Equatable, Codable {
     var saturation: Double = 1.80        // 饱和度
     var dimAmount: Double = 0.30         // 压暗
     var shadowLift: Double = 0.08        // 暗部抬升
+    var musicRhythm: Bool = true         // 音乐律动开关
     var blackCoverPriority: Double = 0.7 // 黑色封面优先程度 0...1
     var blackCoverColorPercent: Double = 70 // 黑封面中其他颜色渲染百分比
 }
@@ -643,9 +644,9 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         }
         let bassEnergy = smootherstep(audioFollow.bass)
         let midHighEnergy = smootherstep(audioFollow.midHigh)
-        let pulseScale = 1 + 0.85 * 0.17 * bassEnergy
-        let bassContrast = 1 + 0.07 * bassEnergy * 0.85
-        let audioSaturation = 1.80 + 0.15 * midHighEnergy * 0.85
+        let pulseScale = settings.musicRhythm ? 1 + 0.85 * 0.17 * bassEnergy : 1
+        let bassContrast = settings.musicRhythm ? 1 + 0.07 * bassEnergy * 0.85 : 1
+        let audioSaturation = settings.musicRhythm ? 1.80 + 0.15 * midHighEnergy * 0.85 : 1.80
 
         // Breathing morph, ~22 s period; switch fold variant at each valley.
         // `--fold-max` (CI screenshots) pins the fold fully formed.

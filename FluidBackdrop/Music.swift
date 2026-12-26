@@ -455,10 +455,12 @@ final class MusicPlayer: ObservableObject {
     @Published var isPlaying = false
     @Published var levels = BackdropAudioLevels.zero
     @Published var statusMessage: String?
+    @Published var currentTime: Double = 0
 
     private var player: AVPlayer?
     private var levelTimer: Timer?
     private let meter = AudioMeter()
+    private var timeObserver: Any?
 
     func play(song: Song, url: URL) {
         let item = AVPlayerItem(url: url)
@@ -471,9 +473,22 @@ final class MusicPlayer: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback)
         try? AVAudioSession.sharedInstance().setActive(true)
         player?.play()
+        currentTime = 0
+        if timeObserver == nil {
+            timeObserver = player?.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 0.05, preferredTimescale: 600),
+                queue: .main) { [weak self] time in
+                Task { @MainActor in self?.currentTime = time.seconds }
+            }
+        }
         currentSong = song
         isPlaying = true
         startMetering()
+    }
+
+    func seek(to seconds: Double) {
+        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        currentTime = seconds
     }
 
     func toggle() {

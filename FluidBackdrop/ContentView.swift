@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var searching = false
     @State private var quality = "320k"
     @State private var message: String?
+    @State private var lyricLines: [LyricLine] = []
 
     /// Debug hook for CI screenshots: `--test-colorful`, `--test-black`,
     /// `--test-white` preload a generated artwork so the render pipeline
@@ -60,7 +61,7 @@ struct ContentView: View {
     @State private var settings = ContentView.loadSettings()
 
     static func loadSettings() -> BackdropSettings {
-        guard let data = UserDefaults.standard.data(forKey: "backdropSettingsOfficial"),
+        guard let data = UserDefaults.standard.data(forKey: "backdropSettingsOfficial2"),
               let decoded = try? JSONDecoder().decode(BackdropSettings.self, from: data)
         else { return BackdropSettings() }
         return decoded
@@ -68,7 +69,7 @@ struct ContentView: View {
 
     private func saveSettings() {
         if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: "backdropSettingsOfficial")
+            UserDefaults.standard.set(data, forKey: "backdropSettingsOfficial2")
         }
     }
 
@@ -78,6 +79,8 @@ struct ContentView: View {
                 .tabItem { Label("背景", systemImage: "photo.on.rectangle.angled") }
             searchPage
                 .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+            lyricsTab
+                .tabItem { Label("歌词", systemImage: "text.quote") }
             settingsPage
                 .tabItem { Label("设置", systemImage: "slider.horizontal.3") }
         }
@@ -305,6 +308,7 @@ struct ContentView: View {
             return
         }
         message = "正在取直链…"
+        Task { lyricLines = await NetEaseLyrics.fetch(songId: song.id) }
         // Cover first so the backdrop reacts immediately.
         if let (data, _) = try? await URLSession.shared.data(
             from: URL(string: song.coverURL.absoluteString + "?param=800y800")!),
@@ -322,6 +326,19 @@ struct ContentView: View {
         }
     }
 
+    private var lyricsTab: some View {
+        ZStack {
+            BackdropView(image: selectedImage,
+                         isPlaying: player.currentSong == nil ? isPlaying : player.isPlaying,
+                         audioLevels: player.levels,
+                         settings: settings)
+                .ignoresSafeArea()
+            LyricsPage(lines: lyricLines,
+                       songName: player.currentSong?.name,
+                       player: player)
+        }
+    }
+
     private var settingsPage: some View {
         ZStack {
             BackdropView(image: selectedImage,
@@ -334,6 +351,7 @@ struct ContentView: View {
                     settingsCard("流动与褶皱") {
                         sliderRow("流动速度", value: $settings.flowSpeed,
                                   range: 0.2...3.0, format: "%.1f×")
+                        Toggle("音乐律动", isOn: $settings.musicRhythm)
                         Toggle("每次融合必须出现明显褶皱",
                                isOn: $settings.alwaysFold)
                         sliderRow("褶皱强度", value: $settings.foldIntensity,
