@@ -488,7 +488,17 @@ final class MusicPlayer: ObservableObject {
                                           repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.levels = self.isPlaying ? self.meter.levels : .zero
+                if self.isPlaying {
+                    self.levels = self.meter.levels
+                } else {
+                    // Decay instead of snapping to zero (pause jitter).
+                    let d = 0.85
+                    self.levels = BackdropAudioLevels(
+                        bass: self.levels.bass * d,
+                        lowMid: self.levels.lowMid * d,
+                        midHigh: self.levels.midHigh * d,
+                        presence: self.levels.presence * d)
+                }
             }
         }
     }

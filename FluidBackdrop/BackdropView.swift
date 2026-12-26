@@ -119,7 +119,6 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         if playing != isPlaying {
             isPlaying = playing
             settledFrames = 0
-            lastFrameTime = nil
         }
         if playing && view.isPaused {
             view.isPaused = false
