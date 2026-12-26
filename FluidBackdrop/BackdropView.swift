@@ -63,7 +63,10 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     private var crossfadeStart: CFTimeInterval = 0
     private var hasSetImage = false
     private let crossfadeDuration: Double = 0.8
-    private let startTime = CACurrentMediaTime()
+    // Simulation clock integrated per frame (dt clamped), starting at
+    // morph 0.86 so the first image already shows a strong fold.
+    private var simTime: Double = 0
+    private var lastFrameTime: CFTimeInterval?
 
     // Intermediate quarter-resolution textures (composite + blur ping-pong).
     private var intermediateA: MTLTexture?
@@ -75,7 +78,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     private var gridBuffers: [MTLBuffer] = []
     private var gridIndexBuffer: MTLBuffer?
     private var gridAspect: Double = 0
-    private var gridVariant = 0
+    private var gridVariant = Int.random(in: 0...5)
     private var previousMorphDelta: Double = 0
 
     private struct CompositeUniforms {
@@ -179,8 +182,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     func setImage(_ image: UIImage?) {
         previousTexture = currentTexture
         // First image appears immediately, later ones crossfade.
-        crossfadeStart = hasSetImage ? CACurrentMediaTime()
-                                     : CACurrentMediaTime() - crossfadeDuration
+        crossfadeStart = hasSetImage ? simTime : simTime - crossfadeDuration
         hasSetImage = true
         if let image, let texture = makeArtworkTexture(from: image) {
             currentTexture = texture
@@ -217,10 +219,10 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                 let v = Double(y) / Double(size - 1)
                 var r = 0.08, g = 0.10, b = 0.14
                 let d1 = (u - 0.28) * (u - 0.28) + (v - 0.34) * (v - 0.34)
-                let s1 = exp(-d1 / (2 * 0.24 * 0.24))
+                let s1 = exp(-d1 / 0.24)
                 r += 0.07 * s1; g += 0.08 * s1; b += 0.13 * s1
                 let d2 = (u - 0.74) * (u - 0.74) + (v - 0.68) * (v - 0.68)
-                let s2 = exp(-d2 / (2 * 0.28 * 0.28))
+                let s2 = exp(-d2 / 0.28)
                 r += 0.05 * s2; g += 0.09 * s2; b += 0.12 * s2
                 let i = (y * size + x) * 4
                 pixels[i]     = UInt8(min(1, r) * 255)
@@ -375,7 +377,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         }
         // Shear: slide along the ridge as a function of across position.
         let shearSign: Double = (variant == 0 || variant == 2 || variant == 4) ? 1 : -1
-        let shearAmount = (variant == 2 || variant == 3 || variant == 5) ? 0.16 : 0.15
+        let shearAmount = [0.16, 0.16, 0.15, 0.15, 0.16, 0.16][variant]
         let shearArg: Double
         switch variant {
         case 2: shearArg = (s1 - 0.50) / 0.30
@@ -509,15 +511,21 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         else { return }
 
         let now = CACurrentMediaTime()
-        let time = now - startTime
+        if let last = lastFrameTime {
+            simTime += min(max(now - last, 0), 0.1)
+        }
+        lastFrameTime = now
+        let time = simTime
 
         // Breathing morph, ~22 s period; switch fold variant at each valley.
         // `--fold-max` (CI screenshots) pins the fold fully formed.
+        let morphRaw = 0.5 * (sin(0.285 * time + 0.8) + 1)
+        // Morph floor: the fold never fully flattens out.
         let morph = ProcessInfo.processInfo.arguments.contains("--fold-max")
             ? 1.0
-            : 0.5 * (sin(0.285 * time + 0.8) + 1)
+            : 0.35 + 0.65 * morphRaw
         let morphDelta = cos(0.285 * time + 0.8)
-        if previousMorphDelta < 0, morphDelta >= 0, morph < 0.05 {
+        if previousMorphDelta < 0, morphDelta >= 0, morphRaw < 0.05 {
             var next = gridVariant
             while next == gridVariant {
                 next = Int.random(in: 0..<gridBuffers.count)
@@ -527,7 +535,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         previousMorphDelta = morphDelta
 
         // Ease-out cubic crossfade over 0.8 s.
-        let fadeT = min(1, max(0, (now - crossfadeStart) / crossfadeDuration))
+        let fadeT = min(1, max(0, (time - crossfadeStart) / crossfadeDuration))
         let easedFade = 1 - pow(1 - fadeT, 3)
 
         // Layer transforms. Angles advance at the specified rates; the
@@ -571,7 +579,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         let longEdge = Double(max(intermediateSize.width, intermediateSize.height))
         // Tuned down from the reference 0.75: at 0.75 the fold ridge's
         // compressed colour boundary was blurred away entirely.
-        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.75)
+        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.45)
         let texelX = Float(1.0 / intermediateSize.width)
         let texelY = Float(1.0 / intermediateSize.height)
 
