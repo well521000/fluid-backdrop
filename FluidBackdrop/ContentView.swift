@@ -185,16 +185,13 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button {
-                        importFromClipboard()
-                    } label: {
-                        Label(lxScriptName.map { "音源：\($0)" } ?? "剪贴板导入 LX 音源",
-                              systemImage: "doc.on.clipboard")
+                    if lxScriptName == nil {
+                        Label("未导入音源，去设置页导入", systemImage: "exclamationmark.circle")
                             .font(.subheadline)
                             .padding(.horizontal, 14)
                             .frame(height: 40)
+                            .liquidGlassCapsule()
                     }
-                    .liquidGlassCapsule()
                     Picker("音质", selection: $quality) {
                         ForEach(["128k", "320k", "flac", "flac24bit"], id: \.self) {
                             Text($0).tag($0)
@@ -358,6 +355,24 @@ struct ContentView: View {
                         sliderRow("其他颜色渲染", value: $settings.blackCoverColorPercent,
                                   range: 0...100, format: "%.0f%%")
                         Text("封面越黑，优先程度越高；其他颜色渲染百分比决定黑底上的彩色元素被提亮、增艳的程度。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    settingsCard("LX 音源") {
+                        HStack {
+                            Text(lxScriptName.map { "当前音源：\($0)" } ?? "尚未导入音源")
+                            Spacer()
+                        }
+                        Button {
+                            importFromClipboard()
+                        } label: {
+                            Label("剪贴板导入 LX 音源", systemImage: "doc.on.clipboard")
+                                .font(.headline)
+                                .padding(.horizontal, 18)
+                                .frame(height: 46)
+                        }
+                        .liquidGlassCapsule()
+                        Text("复制 LX 自定义源脚本后点导入，自动保存。搜索点歌后用脚本返回的直链播放。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
