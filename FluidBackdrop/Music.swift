@@ -391,7 +391,7 @@ final class LXSource {
         if padded.count > 128 { padded = Array(padded.suffix(128)) }
         var out = [UInt8](repeating: 0, count: 128)
         var outLen = out.count
-        let status = SecKeyEncrypt(key, .raw, padded, padded.count, &out, &outLen)
+        let status = SecKeyEncrypt(key, .sigRaw, padded, padded.count, &out, &outLen)
         return status == errSecSuccess ? Array(out.prefix(outLen)) : []
     }
 
