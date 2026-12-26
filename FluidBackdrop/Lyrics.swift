@@ -250,7 +250,7 @@ struct LyricsPage: View {
             let alpha = 0.343 + (1.0 - 0.343) * lit
             return Text(word.text)
                 .foregroundColor(.white.opacity(alpha))
-        }.reduce(Text(""), +))
+        }.reduce(Text(verbatim: "")) { $0 + $1 })
         .font(.system(size: fontSize, weight: .semibold))
     }
 }
