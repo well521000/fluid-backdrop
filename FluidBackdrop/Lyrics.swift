@@ -242,7 +242,7 @@ struct LyricsPage: View {
     /// Word-by-word karaoke sweep with feathered edge.
     private func wordSweep(line: LyricLine, fontSize: CGFloat) -> some View {
         let t = player.currentTime - 0.100
-        return Text(line.words.map { word in
+        return line.words.map { word in
             let progress = min(max((t - word.start) / word.duration, 0), 1)
             // Feather: neighbours of the cursor partially lit.
             let feather = 0.12
@@ -250,7 +250,7 @@ struct LyricsPage: View {
             let alpha = 0.343 + (1.0 - 0.343) * lit
             return Text(word.text)
                 .foregroundColor(.white.opacity(alpha))
-        }.reduce(Text(verbatim: "")) { $0 + $1 })
+        }.reduce(Text(verbatim: "")) { $0 + $1 }
         .font(.system(size: fontSize, weight: .semibold))
     }
 }
