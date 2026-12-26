@@ -60,7 +60,7 @@ struct ContentView: View {
     @State private var settings = ContentView.loadSettings()
 
     static func loadSettings() -> BackdropSettings {
-        guard let data = UserDefaults.standard.data(forKey: "backdropSettings"),
+        guard let data = UserDefaults.standard.data(forKey: "backdropSettingsOfficial"),
               let decoded = try? JSONDecoder().decode(BackdropSettings.self, from: data)
         else { return BackdropSettings() }
         return decoded
@@ -68,7 +68,7 @@ struct ContentView: View {
 
     private func saveSettings() {
         if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: "backdropSettings")
+            UserDefaults.standard.set(data, forKey: "backdropSettingsOfficial")
         }
     }
 
@@ -376,7 +376,7 @@ struct ContentView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    Button("恢复默认") { settings = BackdropSettings() }
+                    Button("恢复官方参数") { settings = BackdropSettings() }
                         .font(.headline)
                         .padding(.horizontal, 22)
                         .frame(height: 50)

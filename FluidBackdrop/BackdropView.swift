@@ -26,9 +26,9 @@ struct BackdropAudioLevels: Equatable {
 /// User-adjustable rendering parameters (settings page).
 struct BackdropSettings: Equatable, Codable {
     var flowSpeed: Double = 1.0          // 流动速度倍率
-    var alwaysFold: Bool = true          // 每次融合必须出现明显褶皱
+    var alwaysFold: Bool = false          // 每次融合必须出现明显褶皱
     var foldIntensity: Double = 1.0      // 褶皱强度
-    var blurScale: Double = 0.45         // 模糊程度
+    var blurScale: Double = 0.75         // 模糊程度
     var saturation: Double = 1.80        // 饱和度
     var dimAmount: Double = 0.30         // 压暗
     var shadowLift: Double = 0.08        // 暗部抬升
