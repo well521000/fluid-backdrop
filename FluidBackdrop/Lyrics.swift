@@ -138,116 +138,51 @@ enum NetEaseLyrics {
     }
 }
 
-// MARK: - Lyrics page (MelismaKit parameters)
+// MARK: - Lyrics page (per-row spring tracks)
 
-struct LyricsPage: View {
-    let lines: [LyricLine]
-    let songName: String?
-    @ObservedObject var player: MusicPlayer
-    @State private var browsing = false
-    @State private var browseTask: Task<Void, Never>?
+/// One row's spring state: absolute y, velocity, pending stagger delay.
+private struct RowSpring {
+    var y: CGFloat
+    var velocity: CGFloat = 0
+    var target: CGFloat
+    var delay: Double = 0
+    var scale: CGFloat = 0.98
+    var scaleVelocity: CGFloat = 0
+    var scaleTarget: CGFloat = 0.98
+}
 
-    private var currentIndex: Int {
-        let t = player.currentTime + 0.6  // display lead-in
-        var idx = 0
-        for (i, line) in lines.enumerated() where line.start <= t { idx = i }
-        return lines.isEmpty ? -1 : idx
-    }
+/// Drives every row on its own spring track with a display link.
+/// Pauses itself once everything settles and playback is stopped.
+@MainActor
+private final class LyricSpringEngine: ObservableObject {
+    @Published private(set) var rows: [RowSpring] = []
+    private var link: CADisplayLink?
+    private var lastTime: CFTimeInterval = 0
+    var playing = false
 
-    var body: some View {
-        GeometryReader { geo in
-            let fontSize: CGFloat = geo.size.width <= 500 ? 30
-                : (geo.size.width <= 900 ? 36 : 44)
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        Color.clear.frame(height: geo.size.height * 0.32)
-                        if lines.isEmpty {
-                            Text(songName == nil ? "先去搜索页点一首歌" : "暂无歌词")
-                                .font(.system(size: 20, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.5))
-                                .padding(.horizontal, 20)
-                        }
-                        ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
-                            lyricRow(line: line, index: i, fontSize: fontSize)
-                                .id(i)
-                                .onTapGesture { player.seek(to: line.start) }
-                        }
-                        Color.clear.frame(height: geo.size.height * 0.6)
-                    }
+    func configure(targets: [CGFloat], focus: Int, viewportHeight: CGFloat,
+                   scales: [CGFloat], immediate: Bool = false) {
+        if rows.count != targets.count {
+            // Entrance: start below the viewport, staggered by distance.
+            rows = targets.enumerated().map { i, target in
+                RowSpring(y: viewportHeight * 2, target: target,
+                          delay: min(0.28, Double(abs(i - focus)) * 0.04),
+                          scale: 0.94, scaleTarget: scales[i])
+            }
+        } else {
+            for i in targets.indices {
+                if abs(rows[i].target - targets[i]) > 0.5 {
+                    rows[i].target = targets[i]
+                    rows[i].delay = immediate ? 0 : Self.staggerDelay(distance: i - focus)
                 }
-                .mask(
-                    VStack(spacing: 0) {
-                        LinearGradient(colors: [.clear, .black],
-                                       startPoint: .top, endPoint: .bottom)
-                            .frame(height: geo.size.height * 0.08)
-                        Color.black
-                        LinearGradient(colors: [.black, .clear],
-                                       startPoint: .top, endPoint: .bottom)
-                            .frame(height: geo.size.height * 0.14)
-                    }
-                )
-                .simultaneousGesture(DragGesture().onChanged { _ in
-                    browsing = true
-                    browseTask?.cancel()
-                }.onEnded { _ in
-                    browseTask = Task {
-                        try? await Task.sleep(nanoseconds: 4_000_000_000)
-                        if !Task.isCancelled { browsing = false }
-                    }
-                })
-                .onChange(of: currentIndex) { _, idx in
-                    guard idx >= 0, !browsing else { return }
-                    withAnimation(.spring(response: 0.55, dampingFraction: 0.85)) {
-                        proxy.scrollTo(idx, anchor: UnitPoint(x: 0.5, y: 0.32))
-                    }
-                }
+                rows[i].scaleTarget = scales[i]
             }
         }
+        start()
     }
 
-    @ViewBuilder
-    private func lyricRow(line: LyricLine, index: Int, fontSize: CGFloat) -> some View {
-        let distance = index - currentIndex
-        let isCurrent = distance == 0
-        let blur: CGFloat = (browsing || isCurrent) ? 0
-            : (distance < 0 ? 4.5 : min(4.5, 1.25 + 1.25 * CGFloat(distance)))
-        VStack(alignment: .leading, spacing: 0) {
-            if isCurrent {
-                TimelineView(.animation) { _ in
-                    wordSweep(line: line, fontSize: fontSize)
-                }
-            } else {
-                Text(line.text)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.223))
-            }
-            if let translation = line.translation, !translation.isEmpty {
-                Text(translation)
-                    .font(.system(size: max(8, fontSize * 0.55)))
-                    .foregroundStyle(.white.opacity(isCurrent ? 0.352 : 0.229))
-            }
-        }
-        .lineSpacing(fontSize * 0.42)
-        .padding(.vertical, fontSize * 0.4)
-        .padding(.horizontal, 20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .opacity(0.8 * (isCurrent ? 1.0 : (browsing ? 0.85 : 0.8)))
-        .blur(radius: blur * 0.566)
-        .scaleEffect(isCurrent || !player.isPlaying ? 1.0 : 0.98,
-                     anchor: .leading)
-        .animation(.spring(response: 0.628, dampingFraction: 0.792)
-            .delay(staggerDelay(distance: distance)),
-                   value: currentIndex)
-        .animation(.easeInOut(duration: 0.42), value: isCurrent)
-    }
-
-    /// Multi-line stagger: rows farther from focus lag and travel more.
-    private func staggerDelay(distance: Int) -> Double {
-        if distance < 0 {
-            // Above focus: capped at 0.02s.
-            return min(0.01 * Double(abs(distance)), 0.02)
-        }
+    static func staggerDelay(distance: Int) -> Double {
+        if distance < 0 { return min(0.01 * Double(abs(distance)), 0.02) }
         if distance == 0 { return 0.07 }
         var delay = 0.07
         var step = 0.05
@@ -255,25 +190,276 @@ struct LyricsPage: View {
         return delay
     }
 
-    /// Word-by-word karaoke sweep with feathered edge.
-    private func wordSweep(line: LyricLine, fontSize: CGFloat) -> some View {
+    func start() {
+        guard link == nil else { return }
+        lastTime = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(step))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func step() {
+        let now = CACurrentMediaTime()
+        let dt = min(max(now - lastTime, 0), 0.05)
+        lastTime = now
+        guard dt > 0 else { return }
+        // Spring: mass 0.9, stiffness 90, damping 14.26.
+        let mass = 0.9, stiffness = 90.0, damping = 14.26
+        var settled = true
+        for i in rows.indices {
+            if rows[i].delay > 0 {
+                rows[i].delay -= dt
+                settled = false
+                continue
+            }
+            // Two substeps keep the stiff spring stable at 60 Hz.
+            for _ in 0..<2 {
+                let h = dt / 2
+                let force = -stiffness * Double(rows[i].y - rows[i].target)
+                    - damping * Double(rows[i].velocity)
+                rows[i].velocity += CGFloat(force / mass * h)
+                rows[i].y += rows[i].velocity * CGFloat(h)
+                let sForce = -stiffness * Double(rows[i].scale - rows[i].scaleTarget)
+                    - damping * Double(rows[i].scaleVelocity)
+                rows[i].scaleVelocity += CGFloat(sForce / mass * h)
+                rows[i].scale += rows[i].scaleVelocity * CGFloat(h)
+            }
+            if abs(rows[i].y - rows[i].target) > 0.05
+                || abs(rows[i].velocity) > 0.5
+                || abs(rows[i].scale - rows[i].scaleTarget) > 0.001 {
+                settled = false
+            }
+        }
+        objectWillChange.send()
+        if settled && !playing { stop() }
+    }
+}
+
+/// Wrapping layout for word views (each word keeps its own transform).
+private struct WordFlowLayout: Layout {
+    var lineHeight: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
+                      cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0, rows = 1
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                rows += 1
+                x = 0
+            }
+            x += size.width
+        }
+        return CGSize(width: maxWidth == .infinity ? x : maxWidth,
+                      height: CGFloat(rows) * lineHeight)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += lineHeight
+            }
+            subview.place(at: CGPoint(x: x, y: y + (lineHeight - size.height) / 2),
+                          proposal: ProposedViewSize(size))
+            x += size.width
+        }
+    }
+}
+
+struct LyricsPage: View {
+    let lines: [LyricLine]
+    let songName: String?
+    @ObservedObject var player: MusicPlayer
+    @StateObject private var engine = LyricSpringEngine()
+    @State private var browsing = false
+    @State private var browseOffset: CGFloat = 0
+    @State private var lastDrag: CGFloat = 0
+    @State private var browseTask: Task<Void, Never>?
+
+    private var focusIndex: Int {
+        guard !lines.isEmpty else { return -1 }
+        let t = player.currentTime + 0.6  // display lead-in
+        var idx = 0
+        for (i, line) in lines.enumerated() where line.start <= t { idx = i }
+        return idx
+    }
+
+    private func groupHeight(_ line: LyricLine, fontSize: CGFloat) -> CGFloat {
+        let hasTranslation = !(line.translation ?? "").isEmpty
+        return fontSize * (hasTranslation ? 3.051 : 2.27)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let fontSize: CGFloat = geo.size.width <= 500 ? 30
+                : (geo.size.width < 900 ? 36 : 44)
+            let focus = focusIndex
+            let heights = lines.map { groupHeight($0, fontSize: fontSize) }
+            var prefix: [CGFloat] = []
+            var acc: CGFloat = 0
+            for h in heights { prefix.append(acc); acc += h }
+            let focusPrefix = focus >= 0 ? prefix[focus] : 0
+            let origin = geo.size.height * 0.32 - 64 - focusPrefix - browseOffset
+            let targets = prefix.map { origin + $0 }
+            let scales: [CGFloat] = lines.indices.map {
+                ($0 == focus || !player.isPlaying) ? 1.0 : 0.98
+            }
+
+            ZStack(alignment: .topLeading) {
+                if lines.isEmpty {
+                    Text(songName == nil ? "先去搜索页点一首歌" : "暂无歌词")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .padding(.horizontal, 20)
+                        .offset(y: geo.size.height * 0.32)
+                }
+                ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
+                    if engine.rows.indices.contains(i) {
+                        lyricRow(line: line, index: i, focus: focus,
+                                 fontSize: fontSize, width: geo.size.width)
+                            .frame(width: geo.size.width,
+                                   height: heights[i], alignment: .topLeading)
+                            .scaleEffect(engine.rows[i].scale, anchor: .leading)
+                            .offset(y: engine.rows[i].y)
+                            .onTapGesture {
+                                browsing = false
+                                browseOffset = 0
+                                player.seek(to: line.start)
+                            }
+                    }
+                }
+                interludeDots(fontSize: fontSize, height: geo.size.height)
+            }
+            .frame(width: geo.size.width, height: geo.size.height,
+                   alignment: .topLeading)
+            .clipped()
+            .mask(
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: geo.size.height * 0.08)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: geo.size.height * 0.14)
+                }
+            )
+            .contentShape(Rectangle())
+            .gesture(DragGesture()
+                .onChanged { value in
+                    browsing = true
+                    browseTask?.cancel()
+                    browseOffset += -(value.translation.height - lastDrag)
+                    lastDrag = value.translation.height
+                }
+                .onEnded { _ in
+                    lastDrag = 0
+                    browseTask = Task {
+                        try? await Task.sleep(nanoseconds: 4_000_000_000)
+                        if !Task.isCancelled {
+                            browsing = false
+                            browseOffset = 0
+                        }
+                    }
+                })
+            .onAppear {
+                engine.playing = player.isPlaying
+                engine.configure(targets: targets, focus: max(focus, 0),
+                                 viewportHeight: geo.size.height, scales: scales)
+            }
+            .onChange(of: focus) { _, _ in
+                engine.configure(targets: targets, focus: max(focus, 0),
+                                 viewportHeight: geo.size.height, scales: scales)
+            }
+            .onChange(of: browseOffset) { _, _ in
+                engine.configure(targets: targets, focus: max(focus, 0),
+                                 viewportHeight: geo.size.height, scales: scales,
+                                 immediate: browsing)
+            }
+            .onChange(of: lines.count) { _, _ in
+                engine.configure(targets: targets, focus: max(focus, 0),
+                                 viewportHeight: geo.size.height, scales: scales)
+            }
+            .onChange(of: player.isPlaying) { _, playing in
+                engine.playing = playing
+                engine.configure(targets: targets, focus: max(focus, 0),
+                                 viewportHeight: geo.size.height, scales: scales)
+                if playing { engine.start() }
+            }
+            .onDisappear { engine.stop() }
+        }
+    }
+
+    @ViewBuilder
+    private func lyricRow(line: LyricLine, index: Int, focus: Int,
+                          fontSize: CGFloat, width: CGFloat) -> some View {
+        let distance = index - focus
+        let isCurrent = distance == 0
+        let blur: CGFloat = (browsing || isCurrent) ? 0
+            : (distance < 0 ? 4.5 : min(4.5, 1.25 + 1.25 * CGFloat(distance))) * 0.566
+        VStack(alignment: .leading, spacing: fontSize * 0.05) {
+            WordFlowLayout(lineHeight: fontSize * 1.42) {
+                ForEach(Array(line.words.enumerated()), id: \.element.id) { wi, word in
+                    wordView(line: line, word: word, wordIndex: wi,
+                             isCurrent: isCurrent, fontSize: fontSize)
+                }
+            }
+            if let translation = line.translation, !translation.isEmpty {
+                Text(translation)
+                    .font(.system(size: max(8, fontSize * 0.55), weight: .regular))
+                    .foregroundStyle(.white.opacity(isCurrent ? 0.352 : 0.229))
+                    .lineLimit(1)
+            }
+        }
+        .padding(.vertical, fontSize * 0.4)
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(0.8 * (isCurrent ? 1.0 : (browsing ? 0.85 : 0.8)))
+        .blur(radius: blur)
+    }
+
+    @ViewBuilder
+    private func wordView(line: LyricLine, word: LyricWord, wordIndex: Int,
+                          isCurrent: Bool, fontSize: CGFloat) -> some View {
+        if isCurrent {
+            TimelineView(.animation) { _ in
+                currentWord(line: line, word: word, wordIndex: wordIndex,
+                            fontSize: fontSize)
+            }
+        } else {
+            Text(word.text)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.223))
+        }
+    }
+
+    /// Current-line word: feathered sweep alpha, 0.05em rise,
+    /// long-note emphasis scale and glow.
+    private func currentWord(line: LyricLine, word: LyricWord,
+                             wordIndex: Int, fontSize: CGFloat) -> some View {
         let t = player.currentTime - 0.100
         let feather = 1.42 * fontSize
         let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
-        // Measured word widths and cursor polyline (time, x).
-        var widths: [CGFloat] = []
+        // Cursor polyline over measured widths.
         var cursorX: CGFloat = -feather / 2
         var nodes: [(Double, CGFloat)] = [(line.words.first?.start ?? line.start, cursorX)]
-        for (i, word) in line.words.enumerated() {
-            var w = (word.text as NSString)
-                .size(withAttributes: [.font: font]).width
-            if i == 0 || i == line.words.count - 1 { w += feather / 2 }
-            widths.append(w)
-            nodes.append((word.start, cursorX))
-            cursorX += w
-            nodes.append((word.start + word.duration, cursorX))
+        var wordCenter: CGFloat = 0
+        for (i, w) in line.words.enumerated() {
+            var width = (w.text as NSString).size(withAttributes: [.font: font]).width
+            if i == 0 || i == line.words.count - 1 { width += feather / 2 }
+            nodes.append((w.start, cursorX))
+            if i == wordIndex { wordCenter = cursorX + width / 2 }
+            cursorX += width
+            nodes.append((w.start + w.duration, cursorX))
         }
-        // Linear interpolation along the polyline.
         var cursor = nodes.last?.1 ?? 0
         if t <= (nodes.first?.0 ?? 0) {
             cursor = nodes.first?.1 ?? 0
@@ -286,22 +472,66 @@ struct LyricsPage: View {
                 break
             }
         }
-        func smoothstep(_ x: CGFloat) -> CGFloat {
-            let u = min(max(x, 0), 1)
-            return u * u * (3 - 2 * u)
+        let u = min(max((wordCenter - (cursor - feather / 2)) / feather, 0), 1)
+        let lit = 1 - u * u * (3 - 2 * u)
+        let alpha = 0.343 + (1.0 - 0.343) * Double(lit)
+
+        let progress = min(max((player.currentTime - word.start) / word.duration, 0), 1)
+        let rise = -0.05 * fontSize * CGFloat(1 - pow(1 - progress, 3))
+
+        // Long-note emphasis.
+        var scale: CGFloat = 1
+        var glow: CGFloat = 0
+        if word.duration >= 1.0 {
+            let x = word.duration / 2
+            let shape = x > 1 ? sqrt(x) : x * x * x
+            let isLast = wordIndex == line.words.count - 1
+            let amount = min(1.2, shape * 0.6 * (isLast ? 1.6 : 1))
+            let pulse = sin(min(progress, 1) * .pi)
+            scale = 1 + 0.1 * CGFloat(amount * pulse)
+            let bx = word.duration / 3
+            let bShape = bx > 1 ? sqrt(bx) : bx * bx * bx
+            let blurAmt = min(0.8, bShape * 0.5 * (isLast ? 1.5 : 1))
+            glow = min(0.3, CGFloat(blurAmt) * 0.3) * fontSize * CGFloat(pulse)
         }
-        var x: CGFloat = -feather / 2
-        var parts: [Text] = []
-        for (i, word) in line.words.enumerated() {
-            let center = x + widths[i] / 2
-            let w = 1 - smoothstep((center - (cursor - feather / 2)) / feather)
-            let alpha = 0.343 + (1.0 - 0.343) * Double(w)
-            // Ordinary-word rise: 0.05em ease-out with progress.
-            parts.append(Text(word.text)
-                .foregroundColor(.white.opacity(alpha)))
-            x += widths[i]
-        }
-        return parts.reduce(Text(verbatim: "")) { $0 + $1 }
+
+        return Text(word.text)
             .font(.system(size: fontSize, weight: .semibold))
+            .foregroundStyle(.white.opacity(alpha))
+            .shadow(color: .white.opacity(glow > 0 ? 0.8 : 0), radius: glow)
+            .scaleEffect(scale)
+            .offset(y: rise)
+    }
+
+    /// Three breathing dots during a >= 4s interlude gap.
+    @ViewBuilder
+    private func interludeDots(fontSize: CGFloat, height: CGFloat) -> some View {
+        let focus = focusIndex
+        if focus >= 0, focus + 1 < lines.count {
+            let gapStart = lines[focus].end
+            let gapEnd = lines[focus + 1].start
+            let now = player.currentTime
+            if gapEnd - gapStart >= 4, now >= gapStart, now < gapEnd - 0.75 {
+                TimelineView(.animation) { context in
+                    let elapsed = now - gapStart
+                    let duration = gapEnd - gapStart
+                    let breathe = 1 + 0.05 * sin(context.date.timeIntervalSinceReferenceDate
+                                                 * 2 * .pi / 4.7)
+                    HStack(spacing: fontSize * 0.45 * 0.7) {
+                        ForEach(0..<3, id: \.self) { i in
+                            let w = min(max(2.25 * elapsed / max(duration - 0.75, 0.1)
+                                            - 0.75 * Double(i), 0.25), 1)
+                            Circle()
+                                .fill(.white.opacity(0.8 * w))
+                                .frame(width: fontSize * 0.45 * 0.7,
+                                       height: fontSize * 0.45 * 0.7)
+                        }
+                    }
+                    .scaleEffect(breathe)
+                    .padding(.horizontal, 20)
+                    .offset(y: height * 0.32 - 64 + fontSize * 0.4)
+                }
+            }
+        }
     }
 }
