@@ -756,6 +756,9 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
             encoder.setVertexBytes(&meshUniforms,
                                    length: MemoryLayout<MeshUniforms>.stride,
                                    index: 1)
+            encoder.setFragmentBytes(&meshUniforms,
+                                     length: MemoryLayout<MeshUniforms>.stride,
+                                     index: 0)
             encoder.setFragmentTexture(texA, index: 0)
             encoder.setFragmentSamplerState(samplerState, index: 0)
             encoder.drawIndexedPrimitives(type: .triangle,
@@ -956,7 +959,8 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
     fragment float4 meshFragment(MeshOut in [[stage_in]],
                                  texture2d<float> tex [[texture(0)]],
-                                 sampler texSampler [[sampler(0)]]) {
+                                 sampler texSampler [[sampler(0)]],
+                                 constant MeshUniforms &u [[buffer(0)]]) {
         float4 sampled = tex.sample(texSampler, in.uv);
         float3 color = sampled.rgb / max(sampled.a, 0.001);
 

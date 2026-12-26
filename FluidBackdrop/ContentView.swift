@@ -7,6 +7,15 @@ struct ContentView: View {
     @State private var selectedImage: UIImage? = ContentView.testImageFromLaunchArguments()
     @State private var showPicker = false
     @State private var isPlaying = true
+    @StateObject private var player = MusicPlayer()
+    @State private var lxSource: LXSource?
+    @State private var lxScriptName: String?
+    @State private var searchText = ""
+    @State private var suggestions: [String] = []
+    @State private var results: [Song] = []
+    @State private var searching = false
+    @State private var quality = "320k"
+    @State private var message: String?
 
     /// Debug hook for CI screenshots: `--test-colorful`, `--test-black`,
     /// `--test-white` preload a generated artwork so the render pipeline
@@ -67,6 +76,8 @@ struct ContentView: View {
         TabView {
             backgroundPage
                 .tabItem { Label("背景", systemImage: "photo.on.rectangle.angled") }
+            searchPage
+                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
             settingsPage
                 .tabItem { Label("设置", systemImage: "slider.horizontal.3") }
         }
@@ -86,16 +97,19 @@ struct ContentView: View {
 
     private var backgroundPage: some View {
         ZStack {
-            BackdropView(image: selectedImage, isPlaying: isPlaying,
+            BackdropView(image: selectedImage,
+                         isPlaying: player.currentSong == nil ? isPlaying : player.isPlaying,
+                         audioLevels: player.levels,
                          settings: settings)
                 .ignoresSafeArea()
             VStack {
                 Spacer()
                 HStack(spacing: 12) {
                     Button {
-                        isPlaying.toggle()
+                        if player.currentSong != nil { player.toggle() }
+                        else { isPlaying.toggle() }
                     } label: {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: (player.currentSong == nil ? isPlaying : player.isPlaying) ? "pause.fill" : "play.fill")
                             .font(.headline)
                             .frame(width: 50, height: 50)
                     }
@@ -116,9 +130,206 @@ struct ContentView: View {
         }
     }
 
+
+    // MARK: - Search page
+
+    private var searchPage: some View {
+        ZStack {
+            BackdropView(image: selectedImage,
+                         isPlaying: player.currentSong == nil ? isPlaying : player.isPlaying,
+                         audioLevels: player.levels,
+                         settings: settings)
+                .ignoresSafeArea()
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                    TextField("搜索歌曲（网易云）", text: $searchText)
+                        .autocorrectionDisabled()
+                        .onSubmit { Task { await runSearch(searchText) } }
+                        .onChange(of: searchText) { _, text in
+                            Task {
+                                try? await Task.sleep(nanoseconds: 300_000_000)
+                                guard text == searchText, !text.isEmpty else {
+                                    if text.isEmpty { suggestions = [] }
+                                    return
+                                }
+                                suggestions = await NetEase.suggest(text)
+                            }
+                        }
+                    if searching { ProgressView() }
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 50)
+                .liquidGlassCapsule()
+
+                if !suggestions.isEmpty && results.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(suggestions, id: \.self) { keyword in
+                            Button {
+                                searchText = keyword
+                                suggestions = []
+                                Task { await runSearch(keyword) }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "magnifyingglass")
+                                        .foregroundStyle(.secondary)
+                                    Text(keyword).foregroundStyle(.primary)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                    }
+                    .liquidGlassCard()
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        importFromClipboard()
+                    } label: {
+                        Label(lxScriptName.map { "音源：\($0)" } ?? "剪贴板导入 LX 音源",
+                              systemImage: "doc.on.clipboard")
+                            .font(.subheadline)
+                            .padding(.horizontal, 14)
+                            .frame(height: 40)
+                    }
+                    .liquidGlassCapsule()
+                    Picker("音质", selection: $quality) {
+                        ForEach(["128k", "320k", "flac", "flac24bit"], id: \.self) {
+                            Text($0).tag($0)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .padding(.horizontal, 10)
+                    .frame(height: 40)
+                    .liquidGlassCapsule()
+                    Spacer()
+                }
+
+                if let message {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule()
+                }
+
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(results) { song in
+                            Button { Task { await play(song) } } label: {
+                                HStack(spacing: 12) {
+                                    AsyncImage(url: URL(string:
+                                        song.coverURL.absoluteString + "?param=120y120")) {
+                                        $0.resizable().scaledToFill()
+                                    } placeholder: {
+                                        Color.gray.opacity(0.3)
+                                    }
+                                    .frame(width: 52, height: 52)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(song.name)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text("\(song.singer) · \(song.albumName)")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if player.currentSong?.id == song.id {
+                                        Image(systemName: player.isPlaying
+                                              ? "waveform" : "pause.fill")
+                                    }
+                                    Text(song.interval)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                                .padding(10)
+                            }
+                            .liquidGlassCard()
+                        }
+                    }
+                    .padding(.bottom, 110)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 24)
+        }
+        .onAppear { restoreSource() }
+    }
+
+    private func runSearch(_ keyword: String) async {
+        let text = keyword.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        searching = true
+        suggestions = []
+        defer { searching = false }
+        do {
+            results = try await NetEase.search(text)
+            message = results.isEmpty ? "没有找到带封面的歌曲" : nil
+        } catch {
+            message = "搜索失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importFromClipboard() {
+        guard let script = UIPasteboard.general.string, !script.isEmpty else {
+            message = "剪贴板是空的，先复制 LX 音源脚本"
+            return
+        }
+        loadSource(script: script, save: true)
+    }
+
+    private func restoreSource() {
+        guard lxSource == nil,
+              let script = UserDefaults.standard.string(forKey: "lxScript")
+        else { return }
+        loadSource(script: script, save: false)
+    }
+
+    private func loadSource(script: String, save: Bool) {
+        guard let source = LXSource(script: script) else {
+            message = "音源导入失败：脚本格式不对或初始化报错"
+            return
+        }
+        lxSource = source
+        lxScriptName = source.name
+        if save { UserDefaults.standard.set(script, forKey: "lxScript") }
+        message = "音源「\(source.name)」已加载"
+    }
+
+    private func play(_ song: Song) async {
+        guard let lxSource else {
+            message = "先剪贴板导入 LX 音源脚本"
+            return
+        }
+        message = "正在取直链…"
+        // Cover first so the backdrop reacts immediately.
+        if let (data, _) = try? await URLSession.shared.data(
+            from: URL(string: song.coverURL.absoluteString + "?param=800y800")!),
+           let image = UIImage(data: data) {
+            selectedImage = image
+        }
+        let q = song.qualitys.contains(quality) ? quality
+            : (song.qualitys.last ?? "128k")
+        do {
+            let url = try await lxSource.musicURL(song: song, quality: q)
+            player.play(song: song, url: url)
+            message = "正在播放：\(song.name)（\(q)）"
+        } catch {
+            message = "取链失败：\(error.localizedDescription)"
+        }
+    }
+
     private var settingsPage: some View {
         ZStack {
-            BackdropView(image: selectedImage, isPlaying: isPlaying,
+            BackdropView(image: selectedImage,
+                         isPlaying: player.currentSong == nil ? isPlaying : player.isPlaying,
+                         audioLevels: player.levels,
                          settings: settings)
                 .ignoresSafeArea()
             ScrollView {
