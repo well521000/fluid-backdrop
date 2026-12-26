@@ -503,7 +503,7 @@ final class AudioMeter {
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passUnretained(self).toOpaque(),
-            init: { _, _, _ in },
+            init: { _, clientInfo, tapStorageOut in tapStorageOut.pointee = clientInfo },
             finalize: { _ in },
             prepare: { _, _, _ in },
             unprepare: { _ in },

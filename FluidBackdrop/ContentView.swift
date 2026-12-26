@@ -60,7 +60,7 @@ struct ContentView: View {
     @State private var settings = ContentView.loadSettings()
 
     static func loadSettings() -> BackdropSettings {
-        guard let data = UserDefaults.standard.data(forKey: "backdropSettings"),
+        guard let data = UserDefaults.standard.data(forKey: "backdropSettingsV2"),
               let decoded = try? JSONDecoder().decode(BackdropSettings.self, from: data)
         else { return BackdropSettings() }
         return decoded
@@ -68,7 +68,7 @@ struct ContentView: View {
 
     private func saveSettings() {
         if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: "backdropSettings")
+            UserDefaults.standard.set(data, forKey: "backdropSettingsV2")
         }
     }
 
@@ -337,7 +337,7 @@ struct ContentView: View {
                         Toggle("每次融合必须出现明显褶皱",
                                isOn: $settings.alwaysFold)
                         sliderRow("褶皱强度", value: $settings.foldIntensity,
-                                  range: 0.5...1.5, format: "%.2f")
+                                  range: 0.5...2.0, format: "%.2f")
                         sliderRow("模糊程度", value: $settings.blurScale,
                                   range: 0.15...0.9, format: "%.2f")
                     }
