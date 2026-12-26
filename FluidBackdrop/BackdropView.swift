@@ -23,10 +23,24 @@ struct BackdropAudioLevels: Equatable {
     static let zero = BackdropAudioLevels()
 }
 
+/// User-adjustable rendering parameters (settings page).
+struct BackdropSettings: Equatable, Codable {
+    var flowSpeed: Double = 1.0          // 流动速度倍率
+    var alwaysFold: Bool = true          // 每次融合必须出现明显褶皱
+    var foldIntensity: Double = 1.0      // 褶皱强度
+    var blurScale: Double = 0.45         // 模糊程度
+    var saturation: Double = 1.80        // 饱和度
+    var dimAmount: Double = 0.30         // 压暗
+    var shadowLift: Double = 0.08        // 暗部抬升
+    var blackCoverPriority: Double = 0.7 // 黑色封面优先程度 0...1
+    var blackCoverColorPercent: Double = 70 // 黑封面中其他颜色渲染百分比
+}
+
 struct BackdropView: UIViewRepresentable {
     var image: UIImage?
     var isPlaying: Bool = true
     var audioLevels: BackdropAudioLevels = .zero
+    var settings: BackdropSettings = BackdropSettings()
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -52,6 +66,7 @@ struct BackdropView: UIViewRepresentable {
         }
         context.coordinator.renderer.setPlaying(isPlaying, view: uiView)
         context.coordinator.renderer.setAudioLevels(audioLevels)
+        context.coordinator.renderer.settings = settings
     }
 
     final class Coordinator {
@@ -90,6 +105,10 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
     private weak var metalView: MTKView?
     // Audio envelopes (three-stage: lowpass+gate, leaky peak hold,
     // asymmetric follow).
+    var settings = BackdropSettings()
+    // Cover analysis for black-cover handling.
+    private var coverDarkness: Double = 0   // 0 bright ... 1 black
+    private var coverColorfulness: Double = 0
     private var audioTarget = BackdropAudioLevels.zero
     private var audioLowpass = BackdropAudioLevels.zero
     private var audioPeak = BackdropAudioLevels.zero
@@ -226,7 +245,33 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
     // MARK: Image intake
 
+    private func analyzeCover(_ image: UIImage?) {
+        guard let image, let cg = image.cgImage else {
+            coverDarkness = 0; coverColorfulness = 0; return
+        }
+        let side = 32
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let ctx = CGContext(
+            data: &pixels, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: side * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var lumSum = 0.0, satSum = 0.0
+        for i in 0..<(side * side) {
+            let r = Double(pixels[i * 4]) / 255
+            let g = Double(pixels[i * 4 + 1]) / 255
+            let b = Double(pixels[i * 4 + 2]) / 255
+            lumSum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            satSum += max(r, g, b) - min(r, g, b)
+        }
+        let avgLum = lumSum / Double(side * side)
+        coverDarkness = min(max(1 - avgLum / 0.35, 0), 1)
+        coverColorfulness = min(satSum / Double(side * side) / 0.4, 1)
+    }
+
     func setImage(_ image: UIImage?) {
+        analyzeCover(image)
         previousTexture = currentTexture
         // First image appears immediately, later ones crossfade.
         crossfadeStart = hasSetImage ? simTime : simTime - crossfadeDuration
@@ -571,7 +616,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
                 * (1 - exp(-dt / tau))
         }
         let pauseRelax = 1 - motionVelocity
-        simTime += dt * motionVelocity
+        simTime += dt * motionVelocity * settings.flowSpeed
         let time = simTime
 
         // Audio envelopes.
@@ -607,9 +652,11 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         // `--fold-max` (CI screenshots) pins the fold fully formed.
         let morphRaw = 0.5 * (sin(0.285 * time + 0.8) + 1)
         // Morph floor: the fold never fully flattens out.
+        let morphFloor = settings.alwaysFold ? 0.35 : 0.0
+        let morphBase = morphFloor + (1 - morphFloor) * morphRaw
         let morph = ProcessInfo.processInfo.arguments.contains("--fold-max")
             ? 1.0
-            : 0.35 + 0.65 * morphRaw
+            : min(morphBase * settings.foldIntensity, 1.2)
         let morphDelta = cos(0.285 * time + 0.8)
         if previousMorphDelta < 0, morphDelta >= 0, morphRaw < 0.05 {
             var next = gridVariant
@@ -637,9 +684,22 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
             LayerUniform(angle: Float(angle2), scale: Float(0.80 * pulseScale),
                          offsetX: Float(orbitX), offsetY: Float(orbitY)),
         ]
+        // Black-cover priority: on dark covers, lift the coloured
+        // elements by the chosen percentage instead of letting the
+        // black swallow them.
+        let blackBoost = coverDarkness * settings.blackCoverPriority
+        let colorRender = settings.blackCoverColorPercent / 100
+        let effectiveSaturation = settings.saturation
+            + (audioSaturation - 1.80)
+            + blackBoost * colorRender * coverColorfulness * 1.2
+        let effectiveDim = max(settings.dimAmount
+            - blackBoost * colorRender * 0.18, 0.05)
+        let effectiveLift = settings.shadowLift
+            + blackBoost * (1 - colorRender * 0.5) * 0.06
         var compositeUniforms = CompositeUniforms(
             time: Float(time), aspect: Float(aspect), crossfade: Float(easedFade),
-            contrast: Float(bassContrast), saturation: Float(audioSaturation))
+            contrast: Float(bassContrast), saturation: Float(effectiveSaturation),
+            pad0: Float(effectiveDim))
 
         // Pass 1: composite three rotating layers into texA.
         if let encoder = commandBuffer.makeRenderCommandEncoder(
@@ -666,7 +726,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         let longEdge = Double(max(intermediateSize.width, intermediateSize.height))
         // Tuned down from the reference 0.75: at 0.75 the fold ridge's
         // compressed colour boundary was blurred away entirely.
-        let sigma = Float(min(88, max(24, longEdge * 0.145)) * 0.45 * (1 + 0.55 * pauseRelax))
+        let sigma = Float(min(88, max(24, longEdge * 0.145)) * settings.blurScale * (1 + 0.55 * pauseRelax))
         let texelX = Float(1.0 / intermediateSize.width)
         let texelY = Float(1.0 / intermediateSize.height)
 
@@ -690,7 +750,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
 
         // Pass 3: fold mesh sampling the blurred texture to the drawable.
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: viewPass) {
-            var meshUniforms = MeshUniforms(morph: Float(morph), pad0: Float(pauseRelax))
+            var meshUniforms = MeshUniforms(morph: Float(morph), pad0: Float(pauseRelax), pad1: Float(effectiveLift))
             encoder.setRenderPipelineState(meshPipeline)
             encoder.setVertexBuffer(gridBuffers[gridVariant], offset: 0, index: 0)
             encoder.setVertexBytes(&meshUniforms,
@@ -827,7 +887,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         float3 color = mix(previous, current, u.crossfade);
 
         // Per-layer dim, contrast, then saturation, fp16 headroom.
-        color = mix(color, float3(0.0), 0.30 + 0.008 * in.layer);
+        color = mix(color, float3(0.0), u.pad0 + 0.008 * in.layer);
         color = 0.5 + (color - 0.5) * u.contrast;
         float lum = dot(color, float3(0.2126, 0.7152, 0.0722));
         color = mix(float3(lum), color, u.saturation);
@@ -901,7 +961,7 @@ final class BackdropRenderer: NSObject, MTKViewDelegate {
         float3 color = sampled.rgb / max(sampled.a, 0.001);
 
         // Uniform shadow lift, then clamp negatives.
-        color = max(mix(color, float3(1.0), 0.08), 0.0);
+        color = max(mix(color, float3(1.0), u.pad1), 0.0);
 
         // Reinhard knee above 0.85, approaching 1.0 asymptotically.
         float3 over = max(color - 0.85, 0.0);
